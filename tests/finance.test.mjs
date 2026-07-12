@@ -1,0 +1,339 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import {
+  calculateFinancials,
+  estimateFallbackCogsPerKg,
+  getEffectiveProductPrice,
+  getProductPriceComparison,
+  priceDeltaPercent,
+  reconstructProductStock,
+  snapshotLegacySales,
+  upsertDailyProductPrice,
+} from "../app/lib/finance.mjs";
+import {
+  CURRENT_SCHEMA_VERSION,
+  DesktopDatabase,
+  isValidState,
+  normalizeStateCollections,
+} from "../desktop/db.mjs";
+
+const close = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
+
+test("reconciles the agreed Bahar Coffee scenario", () => {
+  const data = {
+    products: [], purchases: [],
+    sales: [
+      { id: 1, date: "2026-07-01", customer: "A", total: 70, cogsTotal: 40 },
+      { id: 2, date: "2026-07-02", customer: "A", total: 70, cogsTotal: 40 },
+      { id: 3, date: "2026-07-03", customer: "A", total: 70, cogsTotal: 40 },
+    ],
+    receipts: [
+      { id: 1, date: "2026-07-02", customer: "A", amount: 140, method: "بانک" },
+      { id: 2, date: "2026-07-03", customer: "A", amount: 10, method: "نقدی" },
+    ],
+    checks: [{ id: 1, receivedDate: "2026-07-03", customer: "A", amount: 30, status: "نزد ما" }],
+    expenses: [{ id: 1, date: "2026-07-03", amount: 32 }],
+    settings: { partner: 5, split: 50 },
+  };
+  const result = calculateFinancials(data);
+  assert.deepEqual(result.settledSaleIds, [1, 2]);
+  close(result.revenue, 210); close(result.cogs, 120); close(result.operatingProfit, 58);
+  close(result.clearedCash, 150); close(result.receivables, 60); close(result.pendingChecks, 30);
+  close(result.distributable, 28); close(result.partnerShare, 1.4);
+  close(result.ownerShare, 13.3); close(result.brotherShare, 13.3);
+});
+
+test("does not double count a check receipt and its cleared check", () => {
+  const result = calculateFinancials({
+    products: [], purchases: [],
+    sales: [{ id: 1, date: "2026-01-01", customer: "A", total: 30, cogsTotal: 10 }],
+    receipts: [{ id: 1, date: "2026-01-01", customer: "A", amount: 30, method: "چک" }],
+    checks: [{ id: 1, receivedDate: "2026-01-01", customer: "A", amount: 30, status: "وصول‌شده" }],
+    expenses: [], settings: { partner: 5, split: 50 },
+  });
+  close(result.clearedCash, 30);
+  assert.deepEqual(result.settledSaleIds, [1]);
+});
+
+test("partial payment does not make an invoice distributable", () => {
+  const result = calculateFinancials({
+    products: [], purchases: [], checks: [], expenses: [],
+    sales: [{ id: 1, date: "2026-01-01", customer: "A", total: 100, cogsTotal: 60 }],
+    receipts: [{ id: 1, date: "2026-01-02", customer: "A", amount: 99, method: "بانک" }],
+    settings: { partner: 5, split: 50 },
+  });
+  close(result.distributable, 0);
+  assert.deepEqual(result.settledSaleIds, []);
+});
+
+test("allocates receipts only to the same customer in date/id order", () => {
+  const result = calculateFinancials({
+    products: [], purchases: [], checks: [], expenses: [],
+    sales: [
+      { id: 2, date: "2026-01-01", customer: "A", total: 20, cogsTotal: 5 },
+      { id: 1, date: "2026-01-01", customer: "A", total: 10, cogsTotal: 2 },
+      { id: 3, date: "2026-01-01", customer: "B", total: 10, cogsTotal: 2 },
+    ],
+    receipts: [{ id: 1, date: "2026-01-02", customer: "A", amount: 15, method: "نقدی" }],
+    settings: { partner: 0, split: 50 },
+  });
+  assert.deepEqual(result.settledSaleIds, [1]);
+});
+
+test("uses snapshot COGS and falls back to weighted purchases with 12 percent loss", () => {
+  const base = {
+    products: [{ name: "Mix", formula: [{ bean: "Brazil", pct: 100 }] }],
+    purchases: [{ bean: "Brazil", kg: 100, total: 26.4 }],
+    receipts: [], checks: [], expenses: [], settings: { partner: 5, split: 50 },
+  };
+  close(estimateFallbackCogsPerKg(base, "Mix"), 0.3);
+  const fallback = calculateFinancials({ ...base, sales: [{ id: 1, date: "2026-01-01", product: "Mix", kg: 10, total: 7 }] });
+  close(fallback.cogs, 3);
+  const snapshot = calculateFinancials({ ...base, sales: [{ id: 1, date: "2026-01-01", product: "Mix", kg: 10, total: 7, cogsTotal: 4 }] });
+  close(snapshot.cogs, 4);
+});
+
+test("snapshots legacy invoice price and COGS once and remains idempotent", () => {
+  const original = {
+      products: [{ name: "Mix", price: 900_000, formula: [{ bean: "Brazil", pct: 100 }] }],
+      purchases: [{ bean: "Brazil", kg: 100, total: 26.4 }],
+      sales: [{ id: 1, product: "Mix", kg: 10, total: 7 }],
+    },
+    first = snapshotLegacySales(original);
+  assert.equal(first[0].pricePerKg, 700_000);
+  close(first[0].cogsTotal, 3);
+  assert.equal(original.sales[0].pricePerKg, undefined);
+
+  const second = snapshotLegacySales({
+    products: [{ ...original.products[0], price: 1_500_000 }],
+    purchases: [{ bean: "Brazil", kg: 100, total: 52.8 }],
+    sales: first,
+  });
+  assert.equal(second[0].pricePerKg, 700_000);
+  close(second[0].cogsTotal, 3);
+});
+
+test("applies the report date range to sales, receipts, checks and expenses", () => {
+  const result = calculateFinancials({
+    products: [], purchases: [], settings: { partner: 5, split: 50 },
+    sales: [
+      { id: 1, date: "2026-01-01", customer: "A", total: 10, cogsTotal: 4 },
+      { id: 2, date: "2026-02-01", customer: "A", total: 20, cogsTotal: 8 },
+    ],
+    receipts: [{ id: 1, date: "2026-02-02", customer: "A", amount: 20, method: "بانک" }],
+    checks: [{ id: 1, receivedDate: "2026-01-02", customer: "A", amount: 3, status: "نزد ما" }],
+    expenses: [{ date: "2026-02-02", amount: 2 }],
+  }, { from: "2026-02-01", to: "2026-02-28" });
+  close(result.revenue, 20); close(result.clearedCash, 20); close(result.expenses, 2);
+  close(result.pendingChecks, 0); close(result.distributable, 10);
+});
+
+test("reconstructs stock against the latest production and flags ten percent inclusively", () => {
+  const product = { id: "p1", name: "Mix" };
+  const data = {
+    products: [product],
+    mixes: [
+      { id: 1, date: "2026-07-01", product: "Mix", kg: 100 },
+      { id: 2, date: "2026-07-05", product: "Mix", kg: 50 },
+    ],
+    sales: [
+      { id: 1, date: "2026-07-03", product: "Mix", kg: 90 },
+      { id: 2, date: "2026-07-06", product: "Mix", kg: 54 },
+    ],
+  };
+  const low = reconstructProductStock(data, product);
+  close(low.currentKg, 6);
+  close(low.stockAfterLatestProductionKg, 60);
+  close(low.referenceKg, 60);
+  close(low.remainingPercent, 10);
+  assert.equal(low.status, "low");
+  assert.equal(low.needsRestock, true);
+
+  const out = reconstructProductStock(
+    { ...data, sales: [...data.sales, { id: 3, date: "2026-07-07", product: "Mix", kg: 6 }] },
+    product,
+  );
+  assert.equal(out.currentKg, 0);
+  assert.equal(out.status, "out");
+});
+
+test("uses an explicit stock target when configured", () => {
+  const product = { id: "p1", name: "Mix", stockTargetKg: 200 };
+  const result = reconstructProductStock(
+    {
+      products: [product],
+      mixes: [{ date: "2026-07-01", product: "Mix", kg: 100 }],
+      sales: [{ date: "2026-07-02", product: "Mix", kg: 80 }],
+    },
+    product,
+  );
+  close(result.referenceKg, 200);
+  close(result.remainingPercent, 10);
+  assert.equal(result.referenceKind, "target");
+  assert.equal(result.status, "low");
+});
+
+test("uses D-1 and D-7 carry-forward price baselines and ignores future records", () => {
+  const product = { id: "p1", name: "Mix" },
+    history = [
+      { id: 1, productId: "p1", date: "2026-07-01", priceToman: 100_000 },
+      { id: 2, productId: "p1", date: "2026-07-05", priceToman: 110_000 },
+      { id: 3, productId: "p1", date: "2026-07-10", priceToman: 120_000 },
+      { id: 4, productId: "p1", date: "2026-07-12", priceToman: 121_000 },
+      { id: 5, productId: "p1", date: "2026-07-13", priceToman: 999_000 },
+    ],
+    comparison = getProductPriceComparison(history, product, 121_000, "2026-07-12");
+  assert.equal(comparison.latest.date, "2026-07-12");
+  assert.equal(comparison.previous.priceToman, 120_000);
+  assert.equal(comparison.weekAgo.priceToman, 110_000);
+  close(comparison.previousDeltaPercent, 100 / 120);
+  close(comparison.weekDeltaPercent, 10);
+  assert.equal(priceDeltaPercent(100, 0), null);
+
+  const carried = getProductPriceComparison(
+    history.filter((row) => !["2026-07-10", "2026-07-12"].includes(row.date)),
+    product,
+    110_000,
+    "2026-07-12",
+  );
+  assert.equal(carried.latest.date, "2026-07-05");
+  assert.equal(carried.previous.priceToman, 110_000);
+  assert.equal(carried.weekAgo.priceToman, 110_000);
+  close(carried.previousDeltaPercent, 0);
+  close(carried.weekDeltaPercent, 0);
+
+  const effective = getEffectiveProductPrice(
+    history,
+    product,
+    999_000,
+    "2026-07-12",
+  );
+  assert.equal(effective.price, 121_000);
+  assert.equal(effective.record.date, "2026-07-12");
+  const migratedEffective = getEffectiveProductPrice(
+    history.filter((row) => !["2026-07-10", "2026-07-12"].includes(row.date)),
+    product,
+    999_000,
+    "2026-07-12",
+  );
+  assert.equal(migratedEffective.price, 110_000);
+  assert.equal(migratedEffective.record.date, "2026-07-05");
+
+  const baseline = getProductPriceComparison(
+    [{ productId: "p1", date: "2026-07-12", priceToman: 121_000 }],
+    product,
+    121_000,
+    "2026-07-12",
+  );
+  assert.equal(baseline.previous, null);
+  assert.equal(baseline.weekAgo, null);
+  assert.equal(baseline.previousDeltaPercent, null);
+});
+
+test("replaces a same-day price while preserving older days", () => {
+  const old = [
+      { id: "old", productId: "p1", date: "2026-07-11", priceToman: 100 },
+      { id: "today", productId: "p1", date: "2026-07-12", priceToman: 110 },
+      { id: "duplicate", productId: "p1", date: "2026-07-12", priceToman: 115 },
+    ],
+    next = upsertDailyProductPrice(old, {
+      id: "new-id",
+      productId: "p1",
+      date: "2026-07-12",
+      priceToman: 120,
+    });
+  assert.equal(next.length, 2);
+  assert.equal(next.find((row) => row.date === "2026-07-12").id, "today");
+  assert.equal(next.find((row) => row.date === "2026-07-12").priceToman, 120);
+  assert.equal(old[1].priceToman, 110);
+  assert.equal(old.length, 3);
+});
+
+test("normalizes schema-v1 state into optional price collections without invalidating it", () => {
+  const legacy = {
+    purchases: [], roasts: [], products: [], mixes: [], customers: [],
+    sales: [], receipts: [], checks: [], expenses: [], settings: {},
+  };
+  assert.equal(CURRENT_SCHEMA_VERSION, 2);
+  assert.equal(isValidState(legacy), true);
+  const normalized = normalizeStateCollections(legacy);
+  assert.deepEqual(normalized.priceHistory, []);
+  assert.deepEqual(normalized.supplierSources, []);
+  assert.deepEqual(normalized.supplierQuotes, []);
+  assert.equal(isValidState({ ...legacy, priceHistory: {} }), false);
+});
+
+test("loads and restores a schema-v1 SQLite backup, then saves it as schema v2", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "bahar-coffee-v1-")),
+    database = new DesktopDatabase(directory),
+    legacy = {
+      purchases: [], roasts: [], products: [], mixes: [], customers: [],
+      sales: [], receipts: [], checks: [], expenses: [], settings: {},
+    },
+    json = JSON.stringify(legacy),
+    digest = crypto.createHash("sha256").update(json).digest("hex");
+  try {
+    database.db
+      .prepare("INSERT OR REPLACE INTO app_state VALUES(1,1,1,?,?,?)")
+      .run(json, digest, new Date().toISOString());
+    const loaded = database.loadState();
+    assert.deepEqual(loaded.state.priceHistory, []);
+
+    const saved = database.saveState(loaded.state, loaded.revision);
+    assert.equal(saved.revision, 2);
+    assert.equal(
+      database.db.prepare("SELECT schema_version FROM app_state WHERE id=1").get()
+        .schema_version,
+      CURRENT_SCHEMA_VERSION,
+    );
+    assert.equal(
+      database.db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='priceHistory'")
+        .get().name,
+      "priceHistory",
+    );
+
+    const rawV1Path = path.join(database.backupDir, "raw-schema-v1.sqlite"),
+      rawV1 = new DatabaseSync(rawV1Path);
+    rawV1.exec(
+      "CREATE TABLE app_state(id INTEGER PRIMARY KEY,schema_version INTEGER NOT NULL,revision INTEGER NOT NULL,state_json TEXT NOT NULL,hash TEXT NOT NULL,updated_at TEXT NOT NULL)",
+    );
+    rawV1
+      .prepare("INSERT INTO app_state VALUES(1,1,1,?,?,?)")
+      .run(json, digest, new Date().toISOString());
+    rawV1.close();
+
+    const restored = await database.restoreBackup(rawV1Path);
+    assert.equal(restored.revision, 1);
+    assert.deepEqual(restored.state.supplierSources, []);
+    assert.deepEqual(restored.state.supplierQuotes, []);
+    assert.equal(
+      database.db
+        .prepare("SELECT version FROM migration_history WHERE version=2")
+        .get(),
+      undefined,
+    );
+    const preRestore = database
+      .listBackups()
+      .find((row) => row.kind === "pre-restore");
+    assert.ok(preRestore);
+    const restoredCurrent = await database.restoreBackup(preRestore.path);
+    assert.equal(restoredCurrent.revision, 2);
+    assert.equal(
+      database.db
+        .prepare("SELECT version FROM migration_history WHERE version=2")
+        .get().version,
+      2,
+    );
+    database.db.prepare("UPDATE app_state SET schema_version=99 WHERE id=1").run();
+    assert.throws(() => database.loadState(), /UNSUPPORTED_SCHEMA/);
+  } finally {
+    database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

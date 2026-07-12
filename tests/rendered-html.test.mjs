@@ -1,0 +1,75 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+
+async function render() {
+  const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+  workerUrl.searchParams.set("test", `${process.pid}-${Date.now()}`);
+  const { default: worker } = await import(workerUrl.href);
+  return worker.fetch(
+    new Request("http://localhost/", { headers: { accept: "text/html" } }),
+    { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } },
+    { waitUntil() {}, passThroughOnException() {} },
+  );
+}
+
+test("server-renders the Bahar Coffee dashboard", async () => {
+  const response = await render();
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type") ?? "", /^text\/html\b/i);
+
+  const html = await response.text();
+  assert.match(html, /<html lang="fa" dir="rtl">/i);
+  assert.match(html, /<title>داشبورد قهوه بحار<\/title>/i);
+  assert.match(html, /مدیریت مالی، فروش و انبار قهوه بحار/);
+  assert.match(html, /داشبورد/);
+  assert.match(html, /خرید دانه/);
+  assert.match(html, /فروش و فاکتورها/);
+  assert.match(html, /گزارش‌ها/);
+  assert.match(html, /\.\/bahar-coffee-logo\.png/);
+});
+
+test("keeps desktop persistence sandboxed and private data out of source", async () => {
+  const [main, preload, desktopHtml, packageJson, gitignore, coffeeApp, priceMonitor] =
+    await Promise.all([
+      readFile(new URL("../desktop/main.mjs", import.meta.url), "utf8"),
+      readFile(new URL("../desktop/preload.cjs", import.meta.url), "utf8"),
+      readFile(new URL("../desktop/renderer/index.html", import.meta.url), "utf8"),
+      readFile(new URL("../package.json", import.meta.url), "utf8"),
+      readFile(new URL("../.gitignore", import.meta.url), "utf8"),
+      readFile(new URL("../app/components/CoffeeApp.tsx", import.meta.url), "utf8"),
+      readFile(new URL("../desktop/price-monitor.mjs", import.meta.url), "utf8"),
+    ]);
+
+  assert.match(main, /contextIsolation:\s*true/);
+  assert.match(main, /nodeIntegration:\s*false/);
+  assert.match(main, /sandbox:\s*true/);
+  assert.match(main, /requestSingleInstanceLock/);
+  assert.match(main, /preload\.cjs/);
+  assert.match(main, /enqueueRecoveringOperation\(saveQueue,task\)/);
+  assert.match(main, /queuedRestore=\(p\)=>enqueue\(\(\)=>store\.restoreBackup\(p\)\)/);
+  assert.match(main, /restore:\s*\(_,\s*p\)\s*=>\s*queuedRestore\(p\)/);
+  assert.match(preload, /contextBridge\.exposeInMainWorld/);
+  assert.match(desktopHtml, /Content-Security-Policy/);
+  assert.match(desktopHtml, /connect-src 'none'/);
+  assert.match(packageJson, /Bahar-Coffee-Setup/);
+  assert.match(packageJson, /Bahar-Coffee-Portable/);
+  assert.match(packageJson, /desktop\/price-monitor\.mjs/);
+  assert.match(packageJson, /desktop\/operation-queue\.mjs/);
+  assert.match(gitignore, /\/release\//);
+  assert.match(gitignore, /\*\.sqlite/);
+  assert.match(main, /prices:sync/);
+  assert.match(main, /syncPublicPriceSources/);
+  assert.match(preload, /syncSupplierPrices/);
+  assert.match(coffeeApp, /restoreInProgressRef\.current/);
+  assert.match(coffeeApp, /await desktopSaveQueueRef\.current\.catch/);
+  assert.match(coffeeApp, /تاریخ قیمت نمی‌تواند آینده باشد/);
+  assert.match(priceMonitor, /MAX_BYTES\s*=\s*2\s*\*\s*1024\s*\*\s*1024/);
+  assert.match(priceMonitor, /URL_NOT_ALLOWED/);
+  assert.match(priceMonitor, /redirect:\s*"manual"/);
+
+  const source = [main, preload, desktopHtml, packageJson, coffeeApp].join("\n");
+  assert.doesNotMatch(source, /\b\d{4}\s+\d{4}\s+\d{4}\s+\d{4}\b/);
+  assert.doesNotMatch(source, /\bIR\d{24}\b/);
+  assert.doesNotMatch(source, /\b09\d{9}\b/);
+});

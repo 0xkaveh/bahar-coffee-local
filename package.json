@@ -1,0 +1,65 @@
+{
+  "name": "bahar-coffee-local",
+  "version": "0.1.0",
+  "description": "حسابداری و انبارداری محلی کارگاه قهوه بحار",
+  "author": "Bahar Coffee",
+  "private": true,
+  "main": "desktop/main.mjs",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "dev": "vinext dev",
+    "build": "vinext build",
+    "start": "vinext start",
+    "test": "pnpm build && node --test tests/rendered-html.test.mjs tests/finance.test.mjs tests/price-monitor.test.mjs",
+    "test:finance": "node --test tests/finance.test.mjs",
+    "lint": "eslint .",
+    "db:generate": "drizzle-kit generate",
+    "desktop:renderer": "vite build --config desktop/vite.config.mjs",
+    "desktop:dir": "pnpm desktop:renderer && electron-builder --dir",
+    "desktop:win": "pnpm desktop:renderer && electron-builder --win nsis portable --x64"
+  },
+  "dependencies": {
+    "@fontsource/vazirmatn": "^5.2.8",
+    "drizzle-orm": "0.45.2",
+    "jalaali-js": "^2.0.0",
+    "next": "16.2.6",
+    "react": "19.2.6",
+    "react-dom": "19.2.6",
+    "recharts": "^3.9.2"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "1.37.1",
+    "@tailwindcss/postcss": "4.2.1",
+    "@types/jalaali-js": "^1.2.0",
+    "@types/node": "22.19.19",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "@vitejs/plugin-react": "6.0.2",
+    "@vitejs/plugin-rsc": "0.5.26",
+    "drizzle-kit": "0.31.10",
+    "electron": "43.1.0",
+    "electron-builder": "26.15.6",
+    "eslint": "9.39.4",
+    "eslint-config-next": "16.2.6",
+    "react-server-dom-webpack": "19.2.6",
+    "tailwindcss": "4.2.1",
+    "typescript": "5.9.3",
+    "vinext": "0.0.50",
+    "vite": "8.0.13",
+    "wrangler": "4.92.0"
+  },
+  "type": "module",
+  "build": {
+    "appId": "com.baharcoffee.local",
+    "productName": "Bahar Coffee",
+    "directories": { "output": "release" },
+    "files": ["desktop-dist/**/*", "desktop/main.mjs", "desktop/preload.cjs", "desktop/db.mjs", "desktop/price-monitor.mjs", "desktop/operation-queue.mjs", "package.json"],
+    "asar": true,
+    "win": { "target": [{"target":"nsis","arch":["x64"]},{"target":"portable","arch":["x64"]}] },
+    "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true, "artifactName": "Bahar-Coffee-Setup-${version}-${arch}.${ext}" },
+    "artifactName": "Bahar-Coffee-${version}-${arch}.${ext}",
+    "portable": { "artifactName": "Bahar-Coffee-Portable-${version}-${arch}.${ext}" }
+  }
+}

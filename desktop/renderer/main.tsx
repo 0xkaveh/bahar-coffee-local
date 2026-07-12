@@ -1,0 +1,2 @@
+import React from 'react';import{createRoot}from'react-dom/client';import'@fontsource/vazirmatn/400.css';import'@fontsource/vazirmatn/500.css';import'@fontsource/vazirmatn/700.css';import CoffeeApp from '../../app/components/CoffeeApp';import'../../app/globals.css';import'../../app/invoice.css';import'../../app/polish.css';
+createRoot(document.getElementById('root')!).render(<React.StrictMode><CoffeeApp/></React.StrictMode>);
