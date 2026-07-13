@@ -9,10 +9,12 @@ import {
   calculateFinancials,
   estimateFallbackCogsPerKg,
   getEffectiveProductPrice,
+  getLatestGreenBeanPrice,
   getProductPriceComparison,
   priceDeltaPercent,
   reconstructProductStock,
   snapshotLegacySales,
+  suggestProductPrice,
   upsertDailyProductPrice,
 } from "../app/lib/finance.mjs";
 import {
@@ -23,6 +25,31 @@ import {
 } from "../desktop/db.mjs";
 
 const close = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
+
+test("suggests a weighted product price from fresh bean costs with 12 percent loss and 25 percent profit", () => {
+  const data = {
+    purchases: [
+      { id: "v", bean: "روبوستا ویتنام", date: "2026-07-13", kg: 120, unitPriceToman: 1_015_000 },
+      { id: "pb", bean: "PB", date: "2026-07-13", kg: 60, unitPriceToman: 1_270_000 },
+      { id: "ch", bean: "Cherry", date: "2026-07-13", kg: 60, unitPriceToman: 1_460_000 },
+    ],
+    supplierQuotes: [
+      { id: "bad", bean: "PB", stage: "green", observedAt: "2026-07-14", priceTomanPerKg: 3_000_000, outlier: true },
+    ],
+  };
+  const recommendation = suggestProductPrice(data, [
+    { bean: "روبوستا ویتنام", pct: 70 },
+    { bean: "PB", pct: 20 },
+    { bean: "Cherry", pct: 10 },
+  ], { asOf: "2026-07-13" });
+
+  assert.equal(getLatestGreenBeanPrice(data, "PB", { asOf: "2026-07-13" }).source, "purchase");
+  close(recommendation.weightedGreenToman, 1_110_500);
+  close(recommendation.roastAdjustedToman, 1_243_760);
+  close(recommendation.rawSuggestedToman, 1_554_700);
+  assert.equal(recommendation.suggestedToman, 1_555_000);
+  assert.equal(recommendation.complete, true);
+});
 
 test("reconciles the agreed Bahar Coffee scenario", () => {
   const data = {

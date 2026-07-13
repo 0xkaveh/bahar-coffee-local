@@ -9,6 +9,18 @@ const n = (value) => {
   return Number.isFinite(number) ? number : 0;
 };
 
+const normalizedBeanName = (value) =>
+  String(value || "")
+    .replace(/\u200c/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+
+const beanNamesMatch = (left, right) => {
+  const a = normalizedBeanName(left), b = normalizedBeanName(right);
+  return Boolean(a && b && (a === b || (a.length >= 3 && b.includes(a)) || (b.length >= 3 && a.includes(b))));
+};
+
 const inRange = (date, from, to) =>
   (!from || String(date || "") >= from) && (!to || String(date || "") <= to);
 
@@ -31,6 +43,92 @@ const purchaseTotalMillion = (purchase) => {
   if (Number.isFinite(Number(purchase.total))) return n(purchase.total);
   return n(purchase.totalToman) / 1e6;
 };
+
+const purchaseUnitToman = (purchase) => {
+  const kg = n(purchase?.kg);
+  if (n(purchase?.unitPriceToman) > 0) return n(purchase.unitPriceToman);
+  if (!(kg > 0)) return 0;
+  if (n(purchase?.totalToman) > 0) return n(purchase.totalToman) / kg;
+  return purchaseTotalMillion(purchase) * 1e6 / kg;
+};
+
+/** Selects the freshest usable actual purchase or verified green-bean quote. */
+export function getLatestGreenBeanPrice(data, bean, { asOf } = {}) {
+  const cutoff = /^\d{4}-\d{2}-\d{2}$/.test(String(asOf || "")) ? String(asOf) : null,
+    candidates = [];
+  for (const purchase of data?.purchases || []) {
+    if (!beanNamesMatch(purchase.bean, bean)) continue;
+    const priceToman = purchaseUnitToman(purchase), date = String(purchase.date || "").slice(0, 10);
+    if (!(priceToman > 0) || (cutoff && date && date > cutoff)) continue;
+    candidates.push({
+      bean,
+      priceToman,
+      date,
+      source: "purchase",
+      sourceLabel: "آخرین خرید واقعی",
+      sourceId: purchase.id ?? null,
+    });
+  }
+  for (const quote of data?.supplierQuotes || []) {
+    if (!beanNamesMatch(quote.bean || quote.item || quote.product, bean)) continue;
+    if (quote.stage && quote.stage !== "green") continue;
+    if (quote.stale === true || quote.outlier || quote.unitUnconfirmed || quote.confidence === "review") continue;
+    const priceToman = n(quote.priceTomanPerKg ?? quote.priceToman ?? quote.price),
+      date = String(quote.observedAt || quote.fetchedAt || quote.observedDay || quote.date || "").slice(0, 10);
+    if (!(priceToman > 0) || (cutoff && date && date > cutoff)) continue;
+    candidates.push({
+      bean,
+      priceToman,
+      date,
+      source: "supplier",
+      sourceLabel: "قیمت معتبر تأمین‌کننده",
+      sourceId: quote.sourceId ?? quote.id ?? null,
+    });
+  }
+  return candidates.sort((a, b) =>
+    String(b.date || "").localeCompare(String(a.date || "")) ||
+    (a.source === "purchase" ? -1 : 1),
+  )[0] || null;
+}
+
+/** Builds a weighted per-kilo recommendation using the user's +loss% then +profit% rule. */
+export function suggestProductPrice(
+  data,
+  formula,
+  { roastLossPercent = 12, profitPercent = 25, asOf } = {},
+) {
+  const parts = Array.isArray(formula) ? formula.filter((part) => n(part?.pct) > 0) : [],
+    percentTotal = parts.reduce((sum, part) => sum + n(part.pct), 0),
+    lines = parts.map((part) => {
+      const price = getLatestGreenBeanPrice(data, part.bean, { asOf });
+      return {
+        bean: part.bean,
+        pct: n(part.pct),
+        price,
+        weightedToman: price ? price.priceToman * n(part.pct) / 100 : 0,
+      };
+    }),
+    missingBeans = lines.filter((line) => !line.price).map((line) => line.bean),
+    complete = parts.length > 0 && Math.abs(percentTotal - 100) < 1e-9 && missingBeans.length === 0,
+    weightedGreenToman = lines.reduce((sum, line) => sum + line.weightedToman, 0),
+    lossRate = Math.max(n(roastLossPercent), 0) / 100,
+    profitRate = Math.max(n(profitPercent), 0) / 100,
+    roastAdjustedToman = weightedGreenToman * (1 + lossRate),
+    rawSuggestedToman = roastAdjustedToman * (1 + profitRate),
+    suggestedToman = complete ? Math.round(rawSuggestedToman / 1000) * 1000 : 0;
+  return {
+    complete,
+    percentTotal,
+    lines,
+    missingBeans,
+    roastLossPercent: Math.max(n(roastLossPercent), 0),
+    profitPercent: Math.max(n(profitPercent), 0),
+    weightedGreenToman,
+    roastAdjustedToman,
+    rawSuggestedToman,
+    suggestedToman,
+  };
+}
 
 const sameProduct = (record, product) => {
   if (record?.productId != null && product?.id != null)

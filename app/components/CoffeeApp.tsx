@@ -14,6 +14,7 @@ import {
   reconstructProductStock,
   sanitizeSupplierQuotes,
   snapshotLegacySales,
+  suggestProductPrice,
   upsertDailyProductPrice,
 } from "../lib/finance.mjs";
 import {
@@ -2069,7 +2070,17 @@ export default function CoffeeApp() {
     );
   }
   function Products() {
-    const sum = pcts.reduce((a, b) => a + b, 0);
+    const sum = pcts.reduce((a, b) => a + b, 0),
+      draftFormula = pcts
+        .map((pct, index) => ({ bean: form[`b${index}`] || beans[index], pct }))
+        .filter((part) => part.pct > 0),
+      priceSuggestion = suggestProductPrice(data, draftFormula, {
+        roastLossPercent: 12,
+        profitPercent: 25,
+        asOf: localIsoDate(),
+      }),
+      priceAdjustmentToman = (Number(form.priceAdjustmentThousand) || 0) * 1000,
+      adjustedSuggestionToman = Math.max(priceSuggestion.suggestedToman + priceAdjustmentToman, 0);
     return (
       <Crud
         title="محصول و نسخه محرمانه (کنترل گونه ۸۰/۲۰ در نسخه)"
@@ -2104,6 +2115,69 @@ export default function CoffeeApp() {
                 />
               </label>
             ))}
+            <div className="product-pricing-assistant full-field">
+              <div className="pricing-assistant-head">
+                <div>
+                  <span className="section-kicker">ماشین‌حساب قیمت پیشنهادی</span>
+                  <h3>قیمت هر کیلو بر اساس درصدهای فرمول</h3>
+                </div>
+                <b>{sum}٪</b>
+              </div>
+              {sum !== 100 ? (
+                <div className="pricing-missing">برای محاسبه قیمت، جمع درصدهای فرمول باید دقیقاً ۱۰۰٪ باشد.</div>
+              ) : priceSuggestion.missingBeans.length > 0 ? (
+                <div className="pricing-missing">
+                  <b>برای این دان‌ها قیمت معتبر نداریم:</b>
+                  <span>{priceSuggestion.missingBeans.join("، ")}</span>
+                  <small>ابتدا خرید واقعی یا قیمت معتبر تأمین‌کننده را ثبت کنید؛ قیمت حدسی استفاده نمی‌شود.</small>
+                  <div className="pricing-links">
+                    <button type="button" onClick={() => { resetForm(); setPage("خرید دان سبز"); }}>ثبت خرید دان</button>
+                    <button type="button" onClick={() => { resetForm(); setPage("قیمت‌ها و تأمین‌کنندگان"); }}>بررسی قیمت‌ها</button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="pricing-source-list">
+                    {priceSuggestion.lines.map((line: R) => (
+                      <div key={line.bean}>
+                        <span>{line.bean} · {f(line.pct)}٪</span>
+                        <b>{fThousandToman(line.price.priceToman)} هزار تومان</b>
+                        <small>{line.price.sourceLabel}{line.price.date ? ` · ${toFaDate(line.price.date)}` : ""}</small>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="pricing-calculation">
+                    <div><span>میانگین وزنی دان سبز</span><b>{fThousandToman(priceSuggestion.weightedGreenToman)} هزار تومان</b></div>
+                    <div><span>بعد از افزودن ۱۲٪ افت رُست</span><b>{fThousandToman(priceSuggestion.roastAdjustedToman)} هزار تومان</b></div>
+                    <div><span>بعد از افزودن ۲۵٪ سود</span><b>{fThousandToman(priceSuggestion.suggestedToman)} هزار تومان</b></div>
+                  </div>
+                  <label className="pricing-adjustment">
+                    تعدیل شما روی پیشنهاد (هزار تومان؛ مثبت یا منفی)
+                    <input
+                      type="number"
+                      step="1"
+                      value={form.priceAdjustmentThousand ?? ""}
+                      placeholder="مثلاً ۵۰ یا ‎−۳۰"
+                      onChange={(event) => setForm({ ...form, priceAdjustmentThousand: event.target.value })}
+                    />
+                  </label>
+                  <div className="pricing-confirm">
+                    <div><span>قیمت نهایی پیشنهادی</span><strong>{fThousandToman(adjustedSuggestionToman)} هزار تومان</strong></div>
+                    <button
+                      type="button"
+                      disabled={adjustedSuggestionToman <= 0}
+                      onClick={() => {
+                        setForm({ ...form, price: Math.round(adjustedSuggestionToman / 1000) });
+                        setMsg("قیمت پیشنهادی روی فیلد قیمت فروش قرار گرفت؛ برای ذخیره محصول، دکمه ذخیره را بزنید");
+                      }}
+                    >
+                      تأیید و اعمال این قیمت
+                    </button>
+                  </div>
+                  <p className="pricing-rule-note">محاسبه طبق روش درخواستی شماست: میانگین وزنی قیمت دان × ۱٫۱۲ × ۱٫۲۵. قیمت بدون تأیید شما ذخیره نمی‌شود.</p>
+                </>
+              )}
+            </div>
           </>
         }
         save={() => {
@@ -2127,9 +2201,7 @@ export default function CoffeeApp() {
               globalThis.crypto?.randomUUID?.() ||
               `${Date.now()}-${Math.random()}`,
             price = Math.round(+form.price * 1000),
-            formula = pcts
-              .map((pct, i) => ({ bean: form[`b${i}`] || beans[i], pct }))
-              .filter((x) => x.pct > 0),
+            formula = draftFormula,
             product = {
               id,
               name,
