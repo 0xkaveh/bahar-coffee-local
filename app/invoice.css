@@ -437,6 +437,19 @@
   color: #a14e40;
 }
 
+.invoice-summary .invoice-payable {
+  margin-top: 5px;
+  padding: 12px;
+  border: 0;
+  border-radius: 8px;
+  background: #5b382a;
+  color: #fff;
+}
+
+.invoice-summary .invoice-payable strong {
+  font-size: 15px;
+}
+
 .invoice-bank {
   display: grid;
   grid-template-columns: 1.2fr 1fr 1.3fr;
@@ -452,11 +465,17 @@
 .invoice-bank b {
   display: block;
   margin-top: 4px;
-  font-size: 10px;
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: .035em;
 }
 
 .invoice-bank p {
   margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #fff;
+  border: 1px solid #ead9bd;
 }
 
 .invoice-bank small {

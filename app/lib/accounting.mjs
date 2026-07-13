@@ -94,6 +94,8 @@ export function buildCustomerLedger(data, { asOf } = {}) {
       dueDate: sale.dueDate || sale.paymentDueDate || "",
       total: Math.max(saleTotalMillion(sale), 0),
       paid: 0,
+      allocations: [],
+      paidAt: null,
       pendingCoverage: 0,
       index,
     }))
@@ -181,6 +183,15 @@ export function buildCustomerLedger(data, { asOf } = {}) {
       const open = Math.max(invoice.total - invoice.paid, 0);
       const allocated = Math.min(open, remaining);
       invoice.paid += allocated;
+      if (allocated > 0) {
+        invoice.allocations.push({
+          eventId: event.id,
+          date: event.date,
+          source: event.source,
+          amount: allocated,
+        });
+        if (invoice.paid >= invoice.total - 1e-9) invoice.paidAt = event.date || null;
+      }
       remaining -= allocated;
     }
     if (remaining > 0)

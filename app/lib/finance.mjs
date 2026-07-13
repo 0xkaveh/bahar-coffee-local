@@ -270,14 +270,16 @@ export function reconstructProductStock(data, productOrName) {
         order: 0,
         delta: Math.max(n(row.kg), 0),
       })),
-    ...(data?.sales || [])
-      .filter((row) => row.product === productName)
-      .map((row, index) => ({
-        date: String(row.date || ""),
-        id: row.id ?? index,
-        order: 1,
-        delta: -Math.max(n(row.kg), 0),
-      })),
+    ...(data?.sales || []).flatMap((row, index) =>
+      getSaleItems(row)
+        .filter((item) => item.product === productName)
+        .map((item, itemIndex) => ({
+          date: String(row.date || ""),
+          id: `${row.id ?? index}-${itemIndex}`,
+          order: 1,
+          delta: -Math.max(n(item.kg), 0),
+        })),
+    ),
   ].sort((a, b) => {
     const byDate = a.date.localeCompare(b.date);
     if (byDate) return byDate;
@@ -314,6 +316,33 @@ export function reconstructProductStock(data, productOrName) {
     status,
     needsRestock: status !== "ok",
   };
+}
+
+/** Returns normalized invoice lines while keeping legacy single-product invoices readable. */
+export function getSaleItems(sale) {
+  if (Array.isArray(sale?.items) && sale.items.length)
+    return sale.items.map((item, index) => ({
+      id: item.id ?? `${sale.id ?? "sale"}-item-${index}`,
+      product: item.product || item.productName || "",
+      roastLevel: item.roastLevel || sale.roastLevel || "",
+      kg: Math.max(n(item.kg), 0),
+      pricePerKg: Math.max(n(item.pricePerKg), 0),
+      productTotal: Math.max(
+        n(item.productTotal) || (n(item.kg) * n(item.pricePerKg)) / 1e6,
+        0,
+      ),
+      cogsTotal: item.cogsTotal == null ? null : Math.max(n(item.cogsTotal), 0),
+    }));
+  if (!sale?.product && !(n(sale?.kg) > 0)) return [];
+  return [{
+    id: `${sale?.id ?? "legacy"}-item-0`,
+    product: sale?.product || "",
+    roastLevel: sale?.roastLevel || "",
+    kg: Math.max(n(sale?.kg), 0),
+    pricePerKg: Math.max(n(sale?.pricePerKg), 0),
+    productTotal: Math.max(n(sale?.productTotal), 0),
+    cogsTotal: sale?.cogsTotal == null ? null : Math.max(n(sale.cogsTotal), 0),
+  }];
 }
 
 const median = (values) => {
@@ -464,34 +493,57 @@ export function estimateFallbackCogsPerKg(data, productName) {
 /** Freezes legacy invoices once so later catalog or purchase changes stay prospective. */
 export function snapshotLegacySales(data) {
   return (data.sales || []).map((sale) => {
-    const kg = Math.max(n(sale.kg), 0),
-      product = (data.products || []).find((item) => item.name === sale.product),
+    const rawItems = getSaleItems(sale),
+        items = rawItems.map((item) => {
+          const product = (data.products || []).find((row) => row.name === item.product),
+            legacyProductTotal = rawItems.length === 1
+              ? Math.max(n(sale.total) - (sale.shippingPayer === "با مشتری" ? Math.max(n(sale.shippingCost), 0) : 0), 0)
+              : 0,
+            pricePerKg = item.pricePerKg > 0
+              ? item.pricePerKg
+              : legacyProductTotal > 0 && item.kg > 0
+                ? legacyProductTotal * 1e6 / item.kg
+                : Math.max(n(product?.price), 0),
+          productTotal = item.productTotal > 0
+            ? item.productTotal
+            : legacyProductTotal > 0
+              ? legacyProductTotal
+              : item.kg * pricePerKg / 1e6,
+          cogsTotal = item.cogsTotal != null
+            ? item.cogsTotal
+            : item.kg * estimateFallbackCogsPerKg(data, item.product);
+        return { ...item, pricePerKg, productTotal, cogsTotal };
+      }),
+      kg = items.reduce((sum, item) => sum + item.kg, 0),
       shippingInTotal =
         sale.shippingPayer === "با مشتری" ? Math.max(n(sale.shippingCost), 0) : 0,
-      productTotal =
-        sale.productTotal != null && Number.isFinite(Number(sale.productTotal))
-          ? n(sale.productTotal)
-          : Math.max(n(sale.total) - shippingInTotal, 0),
-      existingPrice = Number(sale.pricePerKg),
-      pricePerKg =
-        sale.pricePerKg != null && Number.isFinite(existingPrice) && existingPrice > 0
-          ? existingPrice
-          : kg > 0 && productTotal > 0
-            ? Math.round((productTotal * 1e6) / kg)
-            : Math.max(n(product?.price), 0),
-      existingCogs = Number(sale.cogsTotal),
-      cogsTotal =
-        sale.cogsTotal != null && Number.isFinite(existingCogs) && existingCogs >= 0
-          ? existingCogs
-          : kg * estimateFallbackCogsPerKg(data, sale.product);
-    return { ...sale, pricePerKg, cogsTotal };
+      productTotal = items.reduce((sum, item) => sum + item.productTotal, 0),
+      cogsTotal = items.reduce((sum, item) => sum + n(item.cogsTotal), 0),
+      total = productTotal + shippingInTotal;
+    return {
+      ...sale,
+      items,
+      kg,
+      product: items.length === 1 ? items[0].product : `${items.length} قلم محصول`,
+      roastLevel: items.length === 1 ? items[0].roastLevel : "ترکیبی",
+      pricePerKg: items.length === 1 ? items[0].pricePerKg : 0,
+      productTotal,
+      cogsTotal,
+      total,
+    };
   });
 }
 
 const saleCogs = (data, sale) =>
   Number.isFinite(Number(sale.cogsTotal))
     ? Number(sale.cogsTotal)
-    : n(sale.kg) * estimateFallbackCogsPerKg(data, sale.product);
+    : getSaleItems(sale).reduce(
+        (sum, item) =>
+          sum + (item.cogsTotal != null
+            ? n(item.cogsTotal)
+            : n(item.kg) * estimateFallbackCogsPerKg(data, item.product)),
+        0,
+      );
 
 /**
  * Financial values use the app's current unit: million tomans.

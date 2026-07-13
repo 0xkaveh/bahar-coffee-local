@@ -48,6 +48,8 @@ test("allocates partial receipts FIFO across only the same customer's invoices",
 
   assert.equal(a.invoices[0].saleId, 1);
   assert.equal(a.invoices[0].status, "paid");
+  assert.equal(a.invoices[0].paidAt, "2026-07-03");
+  close(a.invoices[0].allocations[0].amount, 100);
   close(a.invoices[1].paid, 20);
   assert.equal(a.invoices[1].status, "partial");
   close(a.debt, 30);

@@ -9,6 +9,7 @@ import { BAHAR_WORKSPACE_ID, supabase } from "../lib/supabase";
 import {
   calculateFinancials,
   getEffectiveProductPrice,
+  getSaleItems,
   getProductPriceComparison,
   mergeSupplierQuotes,
   reconstructProductStock,
@@ -51,6 +52,12 @@ const roastLevels = [
   "دارک شکلاتی",
   "لایت",
 ];
+const freshSaleItem = (): R => ({
+  id: globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`,
+  product: "",
+  roastLevel: roastLevels[0],
+  kg: "",
+});
 const pad2 = (n: number) => String(n).padStart(2, "0");
 const faCollator = new Intl.Collator("fa", { numeric: true, sensitivity: "base" });
 const supplierStatusSortValue = (row: R) => {
@@ -187,6 +194,9 @@ const migrate = (x: R) => {
     sales = (x.sales || defaults.sales).map((s: R) => ({
       ...s,
       product: renameProduct(s.product),
+      items: Array.isArray(s.items)
+        ? s.items.map((item: R) => ({ ...item, product: renameProduct(item.product) }))
+        : s.items,
     })),
     sourceMixes = Array.isArray(x.mixes) ? x.mixes : [],
     effectivePurchases = Array.isArray(x.purchases)
@@ -308,6 +318,8 @@ export default function CoffeeApp() {
     [pcts, setPcts] = useState([70, 20, 10, 0]),
     [reportRange, setReportRange] = useState("همه"),
     [selectedInvoice, setSelectedInvoice] = useState<R | null>(null),
+    [saleItems, setSaleItems] = useState<R[]>(() => [freshSaleItem()]),
+    [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null),
     [desktopRevision, setDesktopRevision] = useState(0),
     [desktopReady, setDesktopReady] = useState(false),
     [desktopStatus, setDesktopStatus] = useState("مرورگر محلی"),
@@ -658,8 +670,9 @@ export default function CoffeeApp() {
           .filter((m: R) => m.product === p.name)
           .reduce((s: number, m: R) => s + m.kg, 0) -
           data.sales
-            .filter((x: R) => x.product === p.name)
-            .reduce((s: number, x: R) => s + x.kg, 0),
+            .flatMap((sale: R) => getSaleItems(sale))
+            .filter((item: R) => item.product === p.name)
+            .reduce((s: number, item: R) => s + item.kg, 0),
       ]),
     );
     const financial = calculateFinancials(data),
@@ -705,15 +718,24 @@ export default function CoffeeApp() {
       ? customerLedger.invoices.find(
           (invoice: R) => String(invoice.saleId) === String(selectedInvoice.id),
         )
-      : null;
+      : null,
+    selectedInvoiceCustomerLedger = selectedInvoice
+      ? customerLedger.customers.find((customer: R) => customer.customer === selectedInvoice.customer)
+      : null,
+    selectedInvoiceOtherBalance = Math.max(
+      Number(selectedInvoiceCustomerLedger?.debt || 0) - Number(selectedInvoiceLedger?.open || 0),
+      0,
+    );
   const resetForm = () => {
       setForm(freshForm());
+      setSaleItems([freshSaleItem()]);
       setEditing(null);
       setMsg("");
     },
     startEdit = (collection: string, row: R, values: R = row) => {
       setEditing({ collection, id: String(row.id) });
       setForm({ ...freshForm(), ...values });
+      if (collection === "sales") setSaleItems(getSaleItems(row).map((item: R) => ({ ...item })));
       window.scrollTo({ top: 0, behavior: "smooth" });
       setMsg("در حال ویرایش؛ پس از اصلاح روی «ثبت تغییرات» بزنید");
     },
@@ -960,6 +982,8 @@ export default function CoffeeApp() {
             products={data.products}
             paidAmount={selectedInvoiceLedger?.paid || 0}
             remainingAmount={selectedInvoiceLedger?.open ?? selectedInvoice.total}
+            previousBalance={selectedInvoiceOtherBalance}
+            totalPayable={selectedInvoiceCustomerLedger?.debt ?? selectedInvoiceLedger?.open ?? selectedInvoice.total}
             onClose={() => setSelectedInvoice(null)}
           />
         )}
@@ -968,21 +992,24 @@ export default function CoffeeApp() {
   );
   function Page() {
     if (page === "داشبورد") {
-      const totalSold = data.sales.reduce((s: number, x: R) => s + x.kg, 0),
+      const saleLineRows = data.sales.flatMap((sale: R) =>
+          getSaleItems(sale).map((item: R) => ({ ...item, customer: sale.customer, date: sale.date })),
+        ),
+        totalSold = saleLineRows.reduce((s: number, item: R) => s + item.kg, 0),
         productRows = Object.values(
-          data.sales.reduce((o: R, s: R) => {
-            o[s.product] ??= { name: s.product, kg: 0, revenue: 0 };
-            o[s.product].kg += +s.kg || 0;
-            o[s.product].revenue += +s.total || 0;
+          saleLineRows.reduce((o: R, item: R) => {
+            o[item.product] ??= { name: item.product, kg: 0, revenue: 0 };
+            o[item.product].kg += +item.kg || 0;
+            o[item.product].revenue += +item.productTotal || 0;
             return o;
           }, {}),
         ).sort((a: any, b: any) => b.kg - a.kg),
         beanRows = Object.values(
-          data.sales.reduce((o: R, s: R) => {
-            const p = data.products.find((x: R) => x.name === s.product);
+          saleLineRows.reduce((o: R, item: R) => {
+            const p = data.products.find((x: R) => x.name === item.product);
             p?.formula.forEach((q: R) => {
               o[q.bean] ??= { name: q.bean, kg: 0 };
-              o[q.bean].kg += (s.kg * q.pct) / 100;
+              o[q.bean].kg += (item.kg * q.pct) / 100;
             });
             return o;
           }, {}),
@@ -1319,7 +1346,11 @@ export default function CoffeeApp() {
             <>
               {inp("name", "نام")}
               {inp("phone", "تلفن")}
+              {inp("company", "نام مجموعه / فروشگاه")}
+              {inp("email", "ایمیل")}
+              {inp("nationalId", "کد ملی / شناسه")}
               {inp("addresses", "آدرس‌ها با ؛")}
+              <label className="full-field">یادداشت مشتری<textarea value={form.notes || ""} onChange={(event) => setForm({ ...form, notes: event.target.value })} placeholder="سلیقه، شرایط پرداخت، زمان مناسب تماس یا هر نکته مهم" /></label>
             </>
           }
           save={() => {
@@ -1341,17 +1372,23 @@ export default function CoffeeApp() {
             add("customers", {
               name,
               phone,
+              company: String(form.company || "").trim(),
+              email: String(form.email || "").trim(),
+              nationalId: String(form.nationalId || "").trim(),
+              notes: String(form.notes || "").trim(),
               addresses: String(form.addresses || "")
                 .split("؛")
                 .filter(Boolean),
             });
           }}
-          heads={["نام", "تلفن", "آدرس", "عملیات"]}
+          heads={["نام", "مجموعه", "تلفن", "آدرس", "عملیات"]}
           rows={data.customers.map((x: R) => [
             x.name,
+            x.company || "—",
             x.phone,
             x.addresses.join(" | "),
             <div className="row-actions" key={`${x.id}-actions`}>
+              <button type="button" className="link" onClick={() => { setSelectedCustomerId(String(x.id)); setPage("پرونده مشتری"); }}>پرونده</button>
               <button
                 type="button"
                 className="link"
@@ -1382,6 +1419,70 @@ export default function CoffeeApp() {
           ])}
         />
       );
+    if (page === "پرونده مشتری") {
+      const customer = data.customers.find((row: R) => String(row.id) === String(selectedCustomerId));
+      if (!customer)
+        return <Card title="پرونده مشتری"><p>مشتری پیدا نشد.</p><button type="button" onClick={() => setPage("مشتریان")}>بازگشت</button></Card>;
+      const sales = data.sales.filter((sale: R) => sale.customer === customer.name),
+        lines = sales.flatMap((sale: R) => getSaleItems(sale).map((item: R) => ({ ...item, date: sale.date, saleId: sale.id }))),
+        ledger = customerLedger.customers.find((row: R) => row.customer === customer.name) || {
+          debt: 0, credit: 0, pendingChecks: 0, uncoveredDebt: 0, overdueDebt: 0, invoices: [],
+        },
+        ledgerBySale = new Map((ledger.invoices || []).map((invoice: R) => [String(invoice.saleId), invoice])),
+        currentFa = toFaDate(localIsoDate()), currentMonth = currentFa.slice(0, 7), currentYear = currentFa.slice(0, 4),
+        monthSales = sales.filter((sale: R) => toFaDate(sale.date).slice(0, 7) === currentMonth),
+        yearSales = sales.filter((sale: R) => toFaDate(sale.date).slice(0, 4) === currentYear),
+        sumSales = (rows: R[]) => rows.reduce((sum: number, sale: R) => sum + Number(sale.total || 0), 0),
+        totalWeight = lines.reduce((sum: number, item: R) => sum + Number(item.kg || 0), 0),
+        paidInvoices = (ledger.invoices || []).filter((invoice: R) => invoice.status === "paid" && invoice.paidAt),
+        averagePaymentDays = paidInvoices.length
+          ? paidInvoices.reduce((sum: number, invoice: R) => sum + Math.max(Math.round((new Date(`${invoice.paidAt}T00:00:00Z`).getTime() - new Date(`${invoice.date}T00:00:00Z`).getTime()) / 86_400_000), 0), 0) / paidInvoices.length
+          : null,
+        paymentRows = [
+          ...data.receipts.filter((row: R) => row.customer === customer.name && !String(row.method || "").includes("چک")).map((row: R) => ({ ...row, displayDate: row.date, displayMethod: row.method || "دریافت", displayStatus: "وصول‌شده" })),
+          ...data.checks.filter((row: R) => row.customer === customer.name).map((row: R) => ({ ...row, displayDate: row.receivedDate || row.date || row.due, displayMethod: "چک", displayStatus: row.status })),
+        ].sort((a: R, b: R) => String(b.displayDate || "").localeCompare(String(a.displayDate || ""))),
+        paymentMethods = Object.values(paymentRows.reduce((map: R, row: R) => {
+          const key = row.displayMethod || "نامشخص";
+          map[key] ??= { method: key, amount: 0, count: 0 };
+          map[key].amount += Number(row.amount || 0); map[key].count += 1;
+          return map;
+        }, {})),
+        productSummary = Object.values(lines.reduce((map: R, item: R) => {
+          map[item.product] ??= { product: item.product, kg: 0, amount: 0 };
+          map[item.product].kg += Number(item.kg || 0); map[item.product].amount += Number(item.productTotal || 0);
+          return map;
+        }, {})).sort((a: any, b: any) => b.amount - a.amount),
+        lastSale = [...sales].sort((a: R, b: R) => String(b.date || "").localeCompare(String(a.date || "")))[0],
+        largestSale = [...sales].sort((a: R, b: R) => Number(b.total || 0) - Number(a.total || 0))[0];
+      return (
+        <>
+          <div className="customer-profile-head">
+            <div><button type="button" className="link" onClick={() => setPage("مشتریان")}>← بازگشت به مشتریان</button><span className="section-kicker">پرونده ۳۶۰ درجه مشتری</span><h2>{customer.name}</h2><p>{customer.company || "مشتری حقیقی"} · <span dir="ltr">{customer.phone}</span></p></div>
+            <div className="dashboard-actions"><button type="button" onClick={() => { resetForm(); setForm({ ...freshForm(), customer: customer.name }); setPage("فروش و فاکتورها"); }}>فاکتور جدید</button><button type="button" onClick={() => { resetForm(); setForm({ ...freshForm(), customer: customer.name }); setPage("دریافت‌ها"); }}>ثبت دریافت</button></div>
+          </div>
+          <div className="customer-kpis">
+            <KpiCard label="بدهی فعلی" value={`${fm(ledger.debt)} م.ت`} tone={ledger.debt > 0 ? "danger" : "success"} />
+            <KpiCard label="مانده بدون پوشش چک" value={`${fm(ledger.uncoveredDebt)} م.ت`} tone={ledger.uncoveredDebt > 0 ? "warning" : ""} />
+            <KpiCard label="چک نزد ما" value={`${fm(ledger.pendingChecks)} م.ت`} />
+            <KpiCard label="اعتبار مشتری" value={`${fm(ledger.credit)} م.ت`} tone="success" />
+            <KpiCard label="خرید ماه جاری" value={`${fm(sumSales(monthSales))} م.ت`} />
+            <KpiCard label="خرید سال جاری" value={`${fm(sumSales(yearSales))} م.ت`} />
+            <KpiCard label="میانگین وزن هر خرید" value={`${fm(sales.length ? totalWeight / sales.length : 0)} کیلو`} />
+            <KpiCard label="میانگین زمان پرداخت" value={averagePaymentDays == null ? "سابقه کافی نیست" : `${f(averagePaymentDays)} روز`} />
+          </div>
+          <div className="grid2 customer-profile-grid">
+            <Card title="مشخصات و یادداشت‌ها"><dl className="customer-details"><div><dt>نام</dt><dd>{customer.name}</dd></div><div><dt>مجموعه</dt><dd>{customer.company || "—"}</dd></div><div><dt>تلفن</dt><dd dir="ltr">{customer.phone}</dd></div><div><dt>ایمیل</dt><dd dir="ltr">{customer.email || "—"}</dd></div><div><dt>کد ملی / شناسه</dt><dd>{customer.nationalId || "—"}</dd></div><div><dt>آدرس‌ها</dt><dd>{(customer.addresses || []).join(" | ") || "—"}</dd></div><div className="full"><dt>یادداشت</dt><dd>{customer.notes || "—"}</dd></div></dl></Card>
+            <Card title="الگوی خرید و پرداخت"><div className="customer-insights"><p><span>کل خرید تاریخی</span><b>{fm(sumSales(sales))} م.ت</b></p><p><span>تعداد فاکتور</span><b>{f(sales.length)}</b></p><p><span>میانگین مبلغ فاکتور</span><b>{fm(sales.length ? sumSales(sales) / sales.length : 0)} م.ت</b></p><p><span>بزرگ‌ترین فاکتور</span><b>{largestSale ? `${fm(largestSale.total)} م.ت` : "—"}</b></p><p><span>آخرین خرید</span><b>{lastSale ? toFaDate(lastSale.date) : "—"}</b></p><p><span>بدهی سررسیدگذشته</span><b>{fm(ledger.overdueDebt)} م.ت</b></p></div><div className="payment-methods">{paymentMethods.length ? paymentMethods.map((row: any) => <span key={row.method}>{row.method}: {fm(row.amount)} م.ت · {f(row.count)} بار</span>) : <span>هنوز روش پرداختی ثبت نشده است.</span>}</div></Card>
+          </div>
+          <div className="card table"><div className="table-heading"><h2>سوابق فاکتورها</h2><p>مبلغ، پرداخت و مانده هر فاکتور</p></div><div className="scroll"><table><thead><tr><th>تاریخ</th><th>اقلام</th><th>وزن</th><th>مبلغ</th><th>پرداخت‌شده</th><th>مانده</th><th>سررسید</th><th>فاکتور</th></tr></thead><tbody>{sales.length ? [...sales].sort((a: R, b: R) => String(b.date).localeCompare(String(a.date))).map((sale: R) => { const inv: R = ledgerBySale.get(String(sale.id)) || {}; return <tr key={sale.id}><td>{toFaDate(sale.date)}</td><td>{getSaleItems(sale).map((item: R) => item.product).join(" + ")}</td><td>{fm(getSaleItems(sale).reduce((sum: number, item: R) => sum + item.kg, 0))} kg</td><td>{fm(sale.total)} م.ت</td><td>{fm(inv.paid || 0)} م.ت</td><td className={(inv.open || 0) > 0 ? "money-negative" : "money-positive"}>{fm(inv.open || 0)} م.ت</td><td>{sale.dueDate ? toFaDate(sale.dueDate) : "—"}</td><td><button type="button" className="link" onClick={() => invoice(sale)}>مشاهده</button></td></tr>; }) : <tr><td colSpan={8} className="empty-row">هنوز فاکتوری ثبت نشده است.</td></tr>}</tbody></table></div></div>
+          <div className="grid2 customer-history-grid">
+            <Card title="محصولات خریداری‌شده"><div className="rows">{productSummary.length ? productSummary.map((row: any) => <div key={row.product}><span>{row.product}</span><b>{fm(row.kg)} kg · {fm(row.amount)} م.ت</b></div>) : <p className="hint">هنوز خریدی ثبت نشده است.</p>}</div></Card>
+            <div className="card table"><div className="table-heading"><h2>سوابق پرداخت</h2></div><div className="scroll"><table><thead><tr><th>تاریخ</th><th>روش</th><th>وضعیت</th><th>مبلغ</th></tr></thead><tbody>{paymentRows.length ? paymentRows.map((row: R, index: number) => <tr key={row.id ?? index}><td>{toFaDate(row.displayDate)}</td><td>{row.displayMethod}</td><td>{row.displayStatus}</td><td>{fm(row.amount)} م.ت</td></tr>) : <tr><td colSpan={4} className="empty-row">هنوز پرداختی ثبت نشده است.</td></tr>}</tbody></table></div></div>
+          </div>
+        </>
+      );
+    }
     if (page === "مطالبات و بدهکاران") {
       const activeCustomers = customerLedger.customers.filter(
           (customer: R) =>
@@ -1440,7 +1541,7 @@ export default function CoffeeApp() {
                         <td>{customer.oldestOpenDate ? toFaDate(customer.oldestOpenDate) : "—"}</td>
                         <td><span className={`debt-status ${customer.overdueDebt > 0 ? "overdue" : customer.debt > 0 ? "open" : "credit"}`}>{status}</span></td>
                         <td>
-                          <button
+                          <div className="row-actions"><button type="button" className="link" onClick={() => { const matched = data.customers.find((row: R) => row.name === customer.customer); if (matched) { setSelectedCustomerId(String(matched.id)); setPage("پرونده مشتری"); } }}>پرونده</button><button
                             type="button"
                             className="link"
                             onClick={() => {
@@ -1449,7 +1550,7 @@ export default function CoffeeApp() {
                             }}
                           >
                             ثبت دریافت
-                          </button>
+                          </button></div>
                         </td>
                       </tr>
                     );
@@ -2252,7 +2353,13 @@ export default function CoffeeApp() {
                 )
               : current.mixes,
             sales: previousProduct?.name !== name
-              ? current.sales.map((row: R) => row.product === previousProduct?.name ? { ...row, product: name } : row)
+              ? current.sales.map((row: R) => ({
+                  ...row,
+                  product: row.product === previousProduct?.name ? name : row.product,
+                  items: getSaleItems(row).map((item: R) =>
+                    item.product === previousProduct?.name ? { ...item, product: name } : item,
+                  ),
+                }))
               : current.sales,
             priceHistory: upsertDailyProductPrice(
               (current.priceHistory || []).map((row: R) =>
@@ -2291,7 +2398,7 @@ export default function CoffeeApp() {
               onClick={() => {
               if (
                 data.mixes.some((m: R) => m.product === x.name) ||
-                data.sales.some((s: R) => s.product === x.name)
+                data.sales.some((sale: R) => getSaleItems(sale).some((item: R) => item.product === x.name))
               )
                 return setMsg("قابل حذف نیست؛ سابقه دارد");
               if (confirm("محصول حذف شود؟"))
@@ -2861,39 +2968,59 @@ export default function CoffeeApp() {
         editing?.collection === "sales"
           ? data.sales.find((sale: R) => String(sale.id) === editing.id)
           : null,
-      product = form.product || "",
       customerName = form.customer || data.customers[0]?.name,
       customer = data.customers.find((x: R) => x.name === customerName),
       address = form.address || customer?.addresses?.[0] || "",
-      roastLevel = form.roastLevel || roastLevels[0],
       shippingPayer = form.shippingPayer || "با قهوه بحار",
       shippingCost = Math.max(+form.shippingCost || 0, 0),
       dueDate =
         form.dueDate ||
         isoAddDays(form.date || localIsoDate(), Number(data.settings.reminder || 7)),
-      kg = +form.kg || 0,
-      pricePerKg =
-        +data.products.find((x: R) => x.name === product)?.price || 0,
-      productTotal = (kg * pricePerKg) / 1e6,
+      normalizedItems = saleItems.map((item: R) => {
+        const product = data.products.find((row: R) => row.name === item.product),
+          kg = Math.max(Number(item.kg) || 0, 0),
+          pricePerKg = Math.max(Number(product?.price) || 0, 0);
+        return {
+          ...item,
+          product: item.product || "",
+          roastLevel: item.roastLevel || roastLevels[0],
+          kg,
+          pricePerKg,
+          productTotal: kg * pricePerKg / 1e6,
+          cogsTotal: kg * estimateCogsPerKg(data, item.product),
+        };
+      }),
+      productTotal = normalizedItems.reduce((sum: number, item: R) => sum + item.productTotal, 0),
+      totalKg = normalizedItems.reduce((sum: number, item: R) => sum + item.kg, 0),
       total = productTotal + (shippingPayer === "با مشتری" ? shippingCost : 0),
+      requestedByProduct = normalizedItems.reduce((map: R, item: R) => {
+        map[item.product] = (map[item.product] || 0) + item.kg;
+        return map;
+      }, {}),
+      editingByProduct = getSaleItems(editingSale || {}).reduce((map: R, item: R) => {
+        map[item.product] = (map[item.product] || 0) + item.kg;
+        return map;
+      }, {}),
+      inventoryOk = Object.entries(requestedByProduct).every(
+        ([product, requested]: any) => (C.final[product] || 0) + (editingByProduct[product] || 0) + 1e-9 >= requested,
+      ),
       ok =
         isIsoDate(form.date) &&
         isIsoDate(dueDate) &&
-        kg > 0 &&
+        normalizedItems.length > 0 &&
+        normalizedItems.every((item: R) => item.product && item.kg > 0 && item.pricePerKg > 0) &&
         productTotal > 0 &&
         Boolean(customerName) &&
-        (C.final[product] || 0) +
-          (editingSale?.product === product ? +editingSale.kg || 0 : 0) >=
-          kg;
+        inventoryOk;
     return (
       <Crud
-        title="فروش از موجودی محصول نهایی"
+        title="فاکتور فروش چندمحصولی"
         editing={editing?.collection === "sales"}
         cancel={resetForm}
         note={
-          !ok && kg
-            ? "وزن، مبلغ یا موجودی محصول معتبر نیست."
-            : "فرمول محرمانه در فاکتور نمایش داده نمی‌شود."
+          !inventoryOk
+            ? "موجودی یکی از محصولات برای این فاکتور کافی نیست."
+            : "هر تعداد محصول لازم است اضافه کنید؛ فرمول محرمانه در فاکتور نمایش داده نمی‌شود."
         }
         fields={
           <>
@@ -2903,7 +3030,6 @@ export default function CoffeeApp() {
               value={dueDate}
               onChange={(value) => setForm({ ...form, dueDate: value })}
             />
-            {productSelect("product")}
             {sel(
               "customer",
               "مشتری",
@@ -2911,8 +3037,6 @@ export default function CoffeeApp() {
             )}
             {customer?.addresses?.length > 0 &&
               sel("address", "نشانی تحویل", customer.addresses)}
-            {sel("roastLevel", "درجه رُست", roastLevels)}
-            {inp("kg", "وزن", "number")}
             {sel("shippingPayer", "هزینه ارسال", [
               "با قهوه بحار",
               "با مشتری",
@@ -2925,14 +3049,29 @@ export default function CoffeeApp() {
               example="۱٫۵"
               required={false}
             />
-            <label>
-              قیمت هر کیلو (هزار تومان)
-              <input readOnly value={fThousandToman(pricePerKg)} />
-            </label>
-            <label>
-              مبلغ کل (میلیون تومان)
-              <input readOnly value={fm(total)} />
-            </label>
+            <div className="invoice-lines-editor full-field">
+              <div className="invoice-lines-head">
+                <div><span className="section-kicker">اقلام فاکتور</span><h3>محصولات این سفارش</h3></div>
+                <button type="button" onClick={() => setSaleItems([...saleItems, freshSaleItem()])}>＋ افزودن محصول</button>
+              </div>
+              {saleItems.map((item: R, index: number) => {
+                const calculated = normalizedItems[index] || {}, stock = C.final[item.product] || 0;
+                return (
+                  <div className="invoice-line-card" key={item.id || index}>
+                    <b className="invoice-line-number">ردیف {f(index + 1)}</b>
+                    <label>محصول<select required value={item.product || ""} onChange={(event) => setSaleItems(saleItems.map((row: R, rowIndex: number) => rowIndex === index ? { ...row, product: event.target.value } : row))}><option value="" disabled>{data.products.length ? "انتخاب محصول" : "ابتدا محصول تعریف کنید"}</option>{data.products.map((product: R) => <option key={product.id ?? product.name}>{product.name}</option>)}</select></label>
+                    <label>درجه رُست<select value={item.roastLevel || roastLevels[0]} onChange={(event) => setSaleItems(saleItems.map((row: R, rowIndex: number) => rowIndex === index ? { ...row, roastLevel: event.target.value } : row))}>{roastLevels.map((level) => <option key={level}>{level}</option>)}</select></label>
+                    <label>وزن (کیلو)<input required type="number" min="0.001" step="any" value={item.kg ?? ""} onChange={(event) => setSaleItems(saleItems.map((row: R, rowIndex: number) => rowIndex === index ? { ...row, kg: event.target.value } : row))} /></label>
+                    <label>قیمت هر کیلو<input readOnly value={`${fThousandToman(calculated.pricePerKg || 0)} هزار تومان`} /></label>
+                    <label>مبلغ ردیف<input readOnly value={`${fm(calculated.productTotal || 0)} میلیون تومان`} /></label>
+                    <small className={(Number(item.kg) || 0) > stock + (editingByProduct[item.product] || 0) ? "stock-error" : ""}>موجودی فعلی: {f(stock)} کیلو</small>
+                    <button type="button" className="remove-line" disabled={saleItems.length === 1} onClick={() => setSaleItems(saleItems.filter((_: R, rowIndex: number) => rowIndex !== index))}>حذف ردیف</button>
+                  </div>
+                );
+              })}
+              {data.products.length === 0 && <button type="button" className="product-create-shortcut" onClick={() => { resetForm(); setPage("محصولات و فرمول‌ها"); }}>ابتدا محصول را تعریف کنید</button>}
+              <div className="invoice-live-total"><span>{f(totalKg)} کیلو · {f(normalizedItems.length)} ردیف</span><strong>{fm(total)} میلیون تومان</strong></div>
+            </div>
           </>
         }
         save={() => {
@@ -2948,17 +3087,18 @@ export default function CoffeeApp() {
               id: saleId,
               date: form.date,
               dueDate,
-              product,
+              items: normalizedItems,
+              product: normalizedItems.length === 1 ? normalizedItems[0].product : `${normalizedItems.length} قلم محصول`,
               customer: customerName,
               address,
-              roastLevel,
+              roastLevel: normalizedItems.length === 1 ? normalizedItems[0].roastLevel : "ترکیبی",
               shippingPayer,
               shippingCost,
-              kg,
+              kg: totalKg,
               productTotal,
               total,
-              pricePerKg,
-              cogsTotal: kg * estimateCogsPerKg(data, product),
+              pricePerKg: normalizedItems.length === 1 ? normalizedItems[0].pricePerKg : 0,
+              cogsTotal: normalizedItems.reduce((sum: number, item: R) => sum + item.cogsTotal, 0),
             },
             shippingExpense =
               shippingPayer === "با قهوه بحار" && shippingCost > 0
@@ -2989,14 +3129,13 @@ export default function CoffeeApp() {
           resetForm();
           setMsg("فروش و فاکتور ذخیره شد");
         }}
-        heads={["تاریخ", "سررسید", "مشتری", "محصول", "رُست", "وزن", "مبلغ", "فاکتور", "عملیات"]}
+        heads={["تاریخ", "سررسید", "مشتری", "اقلام", "وزن کل", "مبلغ", "فاکتور", "عملیات"]}
         rows={data.sales.map((x: R) => [
           toFaDate(x.date),
           x.dueDate ? toFaDate(x.dueDate) : "—",
           x.customer,
-          x.product,
-          x.roastLevel || "—",
-          x.kg,
+          getSaleItems(x).map((item: R) => `${item.product} (${f(item.kg)}kg)`).join(" + "),
+          f(getSaleItems(x).reduce((sum: number, item: R) => sum + item.kg, 0)),
           fm(x.total),
           <button className="link" key={x.id} onClick={() => invoice(x)}>
             مشاهده / اشتراک

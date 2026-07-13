@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toFaDate } from "./JalaliDateInput";
+import { getSaleItems } from "../lib/finance.mjs";
 
 type Row = Record<string, any>;
 
@@ -11,6 +12,8 @@ type InvoiceModalProps = {
   products?: Row[];
   paidAmount?: number;
   remainingAmount?: number;
+  previousBalance?: number;
+  totalPayable?: number;
   onClose: () => void;
 };
 
@@ -59,6 +62,8 @@ export default function InvoiceModal({
   products = [],
   paidAmount,
   remainingAmount,
+  previousBalance = 0,
+  totalPayable,
   onClose,
 }: InvoiceModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -93,15 +98,14 @@ export default function InvoiceModal({
         : "پرداخت‌نشده";
   const statusClass =
     remaining <= 0.000001 ? "paid" : paid > 0 ? "partial" : "unpaid";
-  const pricePerKg =
-    Number(invoice.pricePerKg) ||
-    Number(products.find((product) => product.name === invoice.product)?.price) ||
-    0;
-  const productTotal = Math.max(
-    Number(invoice.productTotal ?? total - (invoice.shippingPayer === "با مشتری" ? invoice.shippingCost : 0)) ||
-      0,
-    0,
-  );
+  const items = getSaleItems(invoice).map((item: Row) => {
+    const pricePerKg = Number(item.pricePerKg) || Number(products.find((product) => product.name === item.product)?.price) || 0,
+      productTotal = Number(item.productTotal) || Number(item.kg) * pricePerKg / 1e6;
+    return { ...item, pricePerKg, productTotal };
+  });
+  const productTotal = Math.max(items.reduce((sum: number, item: Row) => sum + Number(item.productTotal || 0), 0), 0),
+    prior = Math.max(Number(previousBalance) || 0, 0),
+    payable = Math.max(Number(totalPayable ?? prior + remaining) || 0, 0);
   const filename = `${invoiceNumber}.png`;
 
   useEffect(() => {
@@ -276,15 +280,17 @@ export default function InvoiceModal({
                 </tr>
               </thead>
               <tbody>
-                <tr>
-                  <td>
-                    <strong>{invoice.product || "—"}</strong>
-                    {invoice.roastLevel && <small>رُست {invoice.roastLevel}</small>}
-                  </td>
-                  <td>{kilograms(invoice.kg)} کیلوگرم</td>
-                  <td>{thousandToman(pricePerKg)} هزار تومان</td>
-                  <td>{million(productTotal)} میلیون تومان</td>
-                </tr>
+                {items.map((item: Row, index: number) => (
+                  <tr key={item.id ?? `${item.product}-${index}`}>
+                    <td>
+                      <strong>{item.product || "—"}</strong>
+                      {item.roastLevel && <small>رُست {item.roastLevel}</small>}
+                    </td>
+                    <td>{kilograms(item.kg)} کیلوگرم</td>
+                    <td>{thousandToman(item.pricePerKg)} هزار تومان</td>
+                    <td>{million(item.productTotal)} میلیون تومان</td>
+                  </tr>
+                ))}
                 {Number(invoice.shippingCost) > 0 && (
                   <tr>
                     <td>
@@ -324,8 +330,16 @@ export default function InvoiceModal({
               <b>{million(paid)} میلیون تومان</b>
             </div>
             <div className={remaining > 0 ? "invoice-remaining" : ""}>
-              <span>مانده</span>
+              <span>مانده همین فاکتور</span>
               <b>{million(remaining)} میلیون تومان</b>
+            </div>
+            <div>
+              <span>مانده قبلی / سایر فاکتورها</span>
+              <b>{million(prior)} میلیون تومان</b>
+            </div>
+            <div className="invoice-payable">
+              <span>کل مبلغ قابل پرداخت مشتری</span>
+              <strong>{million(payable)} میلیون تومان</strong>
             </div>
           </section>
 

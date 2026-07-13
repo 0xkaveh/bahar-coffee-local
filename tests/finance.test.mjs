@@ -10,6 +10,7 @@ import {
   estimateFallbackCogsPerKg,
   getEffectiveProductPrice,
   getLatestGreenBeanPrice,
+  getSaleItems,
   getProductPriceComparison,
   priceDeltaPercent,
   reconstructProductStock,
@@ -49,6 +50,35 @@ test("suggests a weighted product price from fresh bean costs with 12 percent lo
   close(recommendation.rawSuggestedToman, 1_554_700);
   assert.equal(recommendation.suggestedToman, 1_555_000);
   assert.equal(recommendation.complete, true);
+});
+
+test("normalizes multi-product invoices and deducts each line from the correct stock", () => {
+  const data = {
+    products: [
+      { name: "A", price: 1_000_000, formula: [] },
+      { name: "B", price: 2_000_000, formula: [] },
+    ],
+    purchases: [],
+    mixes: [
+      { id: "m1", date: "2026-07-01", product: "A", kg: 20 },
+      { id: "m2", date: "2026-07-01", product: "B", kg: 30 },
+    ],
+    sales: [{
+      id: "s1", date: "2026-07-02", customer: "C", shippingPayer: "با مشتری", shippingCost: 1,
+      items: [
+        { product: "A", roastLevel: "مدیوم", kg: 3, pricePerKg: 1_000_000, productTotal: 3, cogsTotal: 1 },
+        { product: "B", roastLevel: "دارک", kg: 4, pricePerKg: 2_000_000, productTotal: 8, cogsTotal: 3 },
+      ],
+    }],
+  };
+  const [sale] = snapshotLegacySales(data);
+  assert.equal(getSaleItems(sale).length, 2);
+  close(sale.kg, 7);
+  close(sale.productTotal, 11);
+  close(sale.total, 12);
+  close(sale.cogsTotal, 4);
+  close(reconstructProductStock({ ...data, sales: [sale] }, "A").currentKg, 17);
+  close(reconstructProductStock({ ...data, sales: [sale] }, "B").currentKg, 26);
 });
 
 test("reconciles the agreed Bahar Coffee scenario", () => {
