@@ -26,6 +26,12 @@ import {
   normalizeExpenseCategory,
   summarizeExpenses,
 } from "../lib/accounting.mjs";
+import {
+  getPaymentAccounts,
+  isValidIranianCard,
+  isValidIranianIban,
+  withPaymentAccounts,
+} from "../lib/payment-accounts.mjs";
 type R = Record<string, any>;
 const beans = [
   "روبوستا ویتنام",
@@ -206,7 +212,15 @@ const migrate = (x: R) => {
       products: effectiveProducts,
       purchases: effectivePurchases,
       sales,
-    });
+    }),
+    mergedSettings = {
+      ...defaults.settings,
+      ...x.settings,
+      businessFa:
+        x.settings?.businessFa ||
+        x.settings?.business ||
+        defaults.settings.businessFa,
+    };
   return {
     ...defaults,
     ...x,
@@ -222,14 +236,7 @@ const migrate = (x: R) => {
     supplierSources: Array.isArray(x.supplierSources) ? x.supplierSources : [],
     supplierQuotes: sanitizeSupplierQuotes(x.supplierQuotes),
     partnerSettlements: Array.isArray(x.partnerSettlements) ? x.partnerSettlements : [],
-    settings: {
-      ...defaults.settings,
-      ...x.settings,
-      businessFa:
-        x.settings?.businessFa ||
-        x.settings?.business ||
-        defaults.settings.businessFa,
-    },
+    settings: withPaymentAccounts(mergedSettings, getPaymentAccounts(mergedSettings)),
   };
 };
 defaults.settings.thanks = "با تشکر از انتخاب شما";
@@ -241,6 +248,12 @@ const fThousandToman = (toman: number) =>
   new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 3 }).format(
     Number(toman) / 1000,
   );
+const fMoneyThousand = (millionToman: number) =>
+  new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 3 }).format(
+    Number(millionToman || 0) * 1000,
+  );
+const moneyThousandLabel = (millionToman: number) =>
+  `${fMoneyThousand(millionToman)} هزار تومان`;
 const isLikelyTomanEnteredAsThousand = (value: unknown) =>
   Number(value) >= 100_000;
 const thousandTomanHint =
@@ -818,9 +831,18 @@ export default function CoffeeApp() {
       ) : type === "money-thousand" || type === "money-million" ? (
         <MoneyInput
           label={l}
-          value={form[n] ?? null}
-          onValueChange={(value) => setForm({ ...form, [n]: value })}
-          unit={type === "money-thousand" ? "هزار تومان" : "میلیون تومان"}
+          value={
+            type === "money-million" && form[n] != null
+              ? Number(form[n]) * 1000
+              : form[n] ?? null
+          }
+          onValueChange={(value) =>
+            setForm({
+              ...form,
+              [n]: type === "money-million" && value != null ? value / 1000 : value,
+            })
+          }
+          unit="هزار تومان"
           example={type === "money-thousand" ? "۱٬۲۵۰" : "۱۲٬۵۰۰"}
         />
       ) : (
@@ -1057,15 +1079,15 @@ export default function CoffeeApp() {
           </div>
            <div className="stats">
              <S t="سبز" v={C.green} />
-             <S t="مطالبات" v={C.receivables} unit="میلیون تومان" />
-             <S t="سود عملیاتی ماه" v={monthlyPartnerBalances.businessProfit} unit="میلیون تومان" />
+             <S t="مطالبات" v={C.receivables} money />
+             <S t="سود عملیاتی ماه" v={monthlyPartnerBalances.businessProfit} money />
              <S t="فروخته‌شده" v={totalSold} />
            </div>
           <div className="dashboard-finance-strip">
-            <KpiCard label="مانده سهم تعهدی ماه کاوه" value={`${fm(monthlyPartnerBalances.kavehBalance)} م.ت`} tone={monthlyPartnerBalances.kavehBalance < 0 ? "danger" : "success"} />
-            <KpiCard label="مانده سهم تعهدی ماه توحید" value={`${fm(monthlyPartnerBalances.tohidBalance)} م.ت`} tone={monthlyPartnerBalances.tohidBalance < 0 ? "danger" : "success"} />
-            <KpiCard label="خرج نقدی ماه (با خرید دان)" value={`${fm(expenseSummary.month.totalCashOutflow)} م.ت`} />
-            <KpiCard label="مطالبات بدون پوشش چک" value={`${fm(customerLedger.totals.uncoveredReceivables)} م.ت`} tone="warning" />
+            <KpiCard label="مانده سهم تعهدی ماه کاوه" value={moneyThousandLabel(monthlyPartnerBalances.kavehBalance)} tone={monthlyPartnerBalances.kavehBalance < 0 ? "danger" : "success"} />
+            <KpiCard label="مانده سهم تعهدی ماه توحید" value={moneyThousandLabel(monthlyPartnerBalances.tohidBalance)} tone={monthlyPartnerBalances.tohidBalance < 0 ? "danger" : "success"} />
+            <KpiCard label="خرج نقدی ماه (با خرید دان)" value={moneyThousandLabel(expenseSummary.month.totalCashOutflow)} />
+            <KpiCard label="مطالبات بدون پوشش چک" value={moneyThousandLabel(customerLedger.totals.uncoveredReceivables)} tone="warning" />
           </div>
           {partnerSettlement.amountDue > 0 && (
             <button
@@ -1074,7 +1096,7 @@ export default function CoffeeApp() {
               onClick={() => { resetForm(); setPage("برداشت شرکا"); }}
             >
               <span>تسویه سهم شریک بابت {partnerSettlement.periodLabel}</span>
-              <b>{partnerSettlement.remaining > 0 ? `${fm(partnerSettlement.remaining)} میلیون تومان باقی‌مانده` : "تسویه کامل شده"}</b>
+              <b>{partnerSettlement.remaining > 0 ? `${moneyThousandLabel(partnerSettlement.remaining)} باقی‌مانده` : "تسویه کامل شده"}</b>
             </button>
           )}
           <div className="dashboard-actions" aria-label="دسترسی سریع">
@@ -1139,7 +1161,7 @@ export default function CoffeeApp() {
                 <div className="progress-row" key={x.name}>
                   <span>{x.name}</span>
                   <b>
-                    {f(x.kg)} kg · {fm(x.revenue)} م.ت ·{" "}
+                    {f(x.kg)} kg · {moneyThousandLabel(x.revenue)} ·{" "}
                     {f(totalSold ? (x.kg / totalSold) * 100 : 0)}٪
                   </b>
                   <i
@@ -1168,9 +1190,8 @@ export default function CoffeeApp() {
             </Card>
           </div>
           <div className="guardrail">
-            {openChecks} چک نزد ما ({f(C.pendingChecks)} م.ت) · {dueSoonChecks}{" "}
-            نزدیک سررسید · {overdueChecks} معوق · مطالبات {f(C.receivables)}{" "}
-            میلیون تومان
+            {openChecks} چک نزد ما ({moneyThousandLabel(C.pendingChecks)}) · {dueSoonChecks}{" "}
+            نزدیک سررسید · {overdueChecks} معوق · مطالبات {moneyThousandLabel(C.receivables)}
           </div>
         </>
       );
@@ -1190,12 +1211,12 @@ export default function CoffeeApp() {
               {inp("kg", "وزن", "number")}
               {inp("unitPriceThousand", "قیمت هر کیلو", "money-thousand")}
               <label>
-                مبلغ کل (میلیون تومان)
+                مبلغ کل (هزار تومان)
                 <input
                   readOnly
                   value={
                     form.kg && form.unitPriceThousand
-                      ? fm((+form.kg * +form.unitPriceThousand) / 1000)
+                      ? fm(+form.kg * +form.unitPriceThousand)
                       : "—"
                   }
                 />
@@ -1242,7 +1263,7 @@ export default function CoffeeApp() {
             "دانه",
             "وزن",
             "قیمت/kg (هزار تومان)",
-            "مبلغ کل میلیون",
+            "مبلغ کل (هزار تومان)",
             "عملیات",
           ]}
           rows={data.purchases.map((x: R) => [
@@ -1252,7 +1273,7 @@ export default function CoffeeApp() {
             fThousandToman(
               x.unitPriceToman || Math.round((x.total * 1e6) / x.kg),
             ),
-            x.totalToman ? x.totalToman / 1e6 : x.total,
+            fMoneyThousand(x.totalToman ? x.totalToman / 1e6 : x.total),
             rowActions(
               "purchases",
               x,
@@ -1462,23 +1483,23 @@ export default function CoffeeApp() {
             <div className="dashboard-actions"><button type="button" onClick={() => { resetForm(); setForm({ ...freshForm(), customer: customer.name }); setPage("فروش و فاکتورها"); }}>فاکتور جدید</button><button type="button" onClick={() => { resetForm(); setForm({ ...freshForm(), customer: customer.name }); setPage("دریافت‌ها"); }}>ثبت دریافت</button></div>
           </div>
           <div className="customer-kpis">
-            <KpiCard label="بدهی فعلی" value={`${fm(ledger.debt)} م.ت`} tone={ledger.debt > 0 ? "danger" : "success"} />
-            <KpiCard label="مانده بدون پوشش چک" value={`${fm(ledger.uncoveredDebt)} م.ت`} tone={ledger.uncoveredDebt > 0 ? "warning" : ""} />
-            <KpiCard label="چک نزد ما" value={`${fm(ledger.pendingChecks)} م.ت`} />
-            <KpiCard label="اعتبار مشتری" value={`${fm(ledger.credit)} م.ت`} tone="success" />
-            <KpiCard label="خرید ماه جاری" value={`${fm(sumSales(monthSales))} م.ت`} />
-            <KpiCard label="خرید سال جاری" value={`${fm(sumSales(yearSales))} م.ت`} />
+            <KpiCard label="بدهی فعلی" value={moneyThousandLabel(ledger.debt)} tone={ledger.debt > 0 ? "danger" : "success"} />
+            <KpiCard label="مانده بدون پوشش چک" value={moneyThousandLabel(ledger.uncoveredDebt)} tone={ledger.uncoveredDebt > 0 ? "warning" : ""} />
+            <KpiCard label="چک نزد ما" value={moneyThousandLabel(ledger.pendingChecks)} />
+            <KpiCard label="اعتبار مشتری" value={moneyThousandLabel(ledger.credit)} tone="success" />
+            <KpiCard label="خرید ماه جاری" value={moneyThousandLabel(sumSales(monthSales))} />
+            <KpiCard label="خرید سال جاری" value={moneyThousandLabel(sumSales(yearSales))} />
             <KpiCard label="میانگین وزن هر خرید" value={`${fm(sales.length ? totalWeight / sales.length : 0)} کیلو`} />
             <KpiCard label="میانگین زمان پرداخت" value={averagePaymentDays == null ? "سابقه کافی نیست" : `${f(averagePaymentDays)} روز`} />
           </div>
           <div className="grid2 customer-profile-grid">
             <Card title="مشخصات و یادداشت‌ها"><dl className="customer-details"><div><dt>نام</dt><dd>{customer.name}</dd></div><div><dt>مجموعه</dt><dd>{customer.company || "—"}</dd></div><div><dt>تلفن</dt><dd dir="ltr">{customer.phone}</dd></div><div><dt>ایمیل</dt><dd dir="ltr">{customer.email || "—"}</dd></div><div><dt>کد ملی / شناسه</dt><dd>{customer.nationalId || "—"}</dd></div><div><dt>آدرس‌ها</dt><dd>{(customer.addresses || []).join(" | ") || "—"}</dd></div><div className="full"><dt>یادداشت</dt><dd>{customer.notes || "—"}</dd></div></dl></Card>
-            <Card title="الگوی خرید و پرداخت"><div className="customer-insights"><p><span>کل خرید تاریخی</span><b>{fm(sumSales(sales))} م.ت</b></p><p><span>تعداد فاکتور</span><b>{f(sales.length)}</b></p><p><span>میانگین مبلغ فاکتور</span><b>{fm(sales.length ? sumSales(sales) / sales.length : 0)} م.ت</b></p><p><span>بزرگ‌ترین فاکتور</span><b>{largestSale ? `${fm(largestSale.total)} م.ت` : "—"}</b></p><p><span>آخرین خرید</span><b>{lastSale ? toFaDate(lastSale.date) : "—"}</b></p><p><span>بدهی سررسیدگذشته</span><b>{fm(ledger.overdueDebt)} م.ت</b></p></div><div className="payment-methods">{paymentMethods.length ? paymentMethods.map((row: any) => <span key={row.method}>{row.method}: {fm(row.amount)} م.ت · {f(row.count)} بار</span>) : <span>هنوز روش پرداختی ثبت نشده است.</span>}</div></Card>
+            <Card title="الگوی خرید و پرداخت"><div className="customer-insights"><p><span>کل خرید تاریخی</span><b>{moneyThousandLabel(sumSales(sales))}</b></p><p><span>تعداد فاکتور</span><b>{f(sales.length)}</b></p><p><span>میانگین مبلغ فاکتور</span><b>{moneyThousandLabel(sales.length ? sumSales(sales) / sales.length : 0)}</b></p><p><span>بزرگ‌ترین فاکتور</span><b>{largestSale ? moneyThousandLabel(largestSale.total) : "—"}</b></p><p><span>آخرین خرید</span><b>{lastSale ? toFaDate(lastSale.date) : "—"}</b></p><p><span>بدهی سررسیدگذشته</span><b>{moneyThousandLabel(ledger.overdueDebt)}</b></p></div><div className="payment-methods">{paymentMethods.length ? paymentMethods.map((row: any) => <span key={row.method}>{row.method}: {moneyThousandLabel(row.amount)} · {f(row.count)} بار</span>) : <span>هنوز روش پرداختی ثبت نشده است.</span>}</div></Card>
           </div>
-          <div className="card table"><div className="table-heading"><h2>سوابق فاکتورها</h2><p>مبلغ، پرداخت و مانده هر فاکتور</p></div><div className="scroll"><table><thead><tr><th>تاریخ</th><th>اقلام</th><th>وزن</th><th>مبلغ</th><th>پرداخت‌شده</th><th>مانده</th><th>سررسید</th><th>فاکتور</th></tr></thead><tbody>{sales.length ? [...sales].sort((a: R, b: R) => String(b.date).localeCompare(String(a.date))).map((sale: R) => { const inv: R = ledgerBySale.get(String(sale.id)) || {}; return <tr key={sale.id}><td>{toFaDate(sale.date)}</td><td>{getSaleItems(sale).map((item: R) => item.product).join(" + ")}</td><td>{fm(getSaleItems(sale).reduce((sum: number, item: R) => sum + item.kg, 0))} kg</td><td>{fm(sale.total)} م.ت</td><td>{fm(inv.paid || 0)} م.ت</td><td className={(inv.open || 0) > 0 ? "money-negative" : "money-positive"}>{fm(inv.open || 0)} م.ت</td><td>{sale.dueDate ? toFaDate(sale.dueDate) : "—"}</td><td><button type="button" className="link" onClick={() => invoice(sale)}>مشاهده</button></td></tr>; }) : <tr><td colSpan={8} className="empty-row">هنوز فاکتوری ثبت نشده است.</td></tr>}</tbody></table></div></div>
+          <div className="card table"><div className="table-heading"><h2>سوابق فاکتورها</h2><p>همه مبالغ به هزار تومان</p></div><div className="scroll"><table><thead><tr><th>تاریخ</th><th>اقلام</th><th>وزن</th><th>مبلغ (هزار تومان)</th><th>پرداخت‌شده</th><th>مانده</th><th>سررسید</th><th>فاکتور</th></tr></thead><tbody>{sales.length ? [...sales].sort((a: R, b: R) => String(b.date).localeCompare(String(a.date))).map((sale: R) => { const inv: R = ledgerBySale.get(String(sale.id)) || {}; return <tr key={sale.id}><td>{toFaDate(sale.date)}</td><td>{getSaleItems(sale).map((item: R) => item.product).join(" + ")}</td><td>{fm(getSaleItems(sale).reduce((sum: number, item: R) => sum + item.kg, 0))} kg</td><td>{fMoneyThousand(sale.total)}</td><td>{fMoneyThousand(inv.paid || 0)}</td><td className={(inv.open || 0) > 0 ? "money-negative" : "money-positive"}>{fMoneyThousand(inv.open || 0)}</td><td>{sale.dueDate ? toFaDate(sale.dueDate) : "—"}</td><td><button type="button" className="link" onClick={() => invoice(sale)}>مشاهده</button></td></tr>; }) : <tr><td colSpan={8} className="empty-row">هنوز فاکتوری ثبت نشده است.</td></tr>}</tbody></table></div></div>
           <div className="grid2 customer-history-grid">
-            <Card title="محصولات خریداری‌شده"><div className="rows">{productSummary.length ? productSummary.map((row: any) => <div key={row.product}><span>{row.product}</span><b>{fm(row.kg)} kg · {fm(row.amount)} م.ت</b></div>) : <p className="hint">هنوز خریدی ثبت نشده است.</p>}</div></Card>
-            <div className="card table"><div className="table-heading"><h2>سوابق پرداخت</h2></div><div className="scroll"><table><thead><tr><th>تاریخ</th><th>روش</th><th>وضعیت</th><th>مبلغ</th></tr></thead><tbody>{paymentRows.length ? paymentRows.map((row: R, index: number) => <tr key={row.id ?? index}><td>{toFaDate(row.displayDate)}</td><td>{row.displayMethod}</td><td>{row.displayStatus}</td><td>{fm(row.amount)} م.ت</td></tr>) : <tr><td colSpan={4} className="empty-row">هنوز پرداختی ثبت نشده است.</td></tr>}</tbody></table></div></div>
+            <Card title="محصولات خریداری‌شده"><div className="rows">{productSummary.length ? productSummary.map((row: any) => <div key={row.product}><span>{row.product}</span><b>{fm(row.kg)} kg · {moneyThousandLabel(row.amount)}</b></div>) : <p className="hint">هنوز خریدی ثبت نشده است.</p>}</div></Card>
+            <div className="card table"><div className="table-heading"><h2>سوابق پرداخت</h2><p>همه مبالغ به هزار تومان</p></div><div className="scroll"><table><thead><tr><th>تاریخ</th><th>روش</th><th>وضعیت</th><th>مبلغ (هزار تومان)</th></tr></thead><tbody>{paymentRows.length ? paymentRows.map((row: R, index: number) => <tr key={row.id ?? index}><td>{toFaDate(row.displayDate)}</td><td>{row.displayMethod}</td><td>{row.displayStatus}</td><td>{fMoneyThousand(row.amount)}</td></tr>) : <tr><td colSpan={4} className="empty-row">هنوز پرداختی ثبت نشده است.</td></tr>}</tbody></table></div></div>
           </div>
         </>
       );
@@ -1501,10 +1522,10 @@ export default function CoffeeApp() {
             </button>
           </div>
           <div className="debt-kpis">
-            <KpiCard label="کل مطالبات" value={`${fm(customerLedger.totals.receivables)} میلیون تومان`} tone="danger" />
-            <KpiCard label="مطالبات سررسیدگذشته" value={`${fm(customerLedger.totals.overdueReceivables)} میلیون تومان`} tone="warning" />
-            <KpiCard label="چک‌های نزد ما" value={`${fm(customerLedger.totals.pendingChecks)} میلیون تومان`} />
-            <KpiCard label="اعتبار مشتریان" value={`${fm(customerLedger.totals.credit)} میلیون تومان`} tone="success" />
+            <KpiCard label="کل مطالبات" value={moneyThousandLabel(customerLedger.totals.receivables)} tone="danger" />
+            <KpiCard label="مطالبات سررسیدگذشته" value={moneyThousandLabel(customerLedger.totals.overdueReceivables)} tone="warning" />
+            <KpiCard label="چک‌های نزد ما" value={moneyThousandLabel(customerLedger.totals.pendingChecks)} />
+            <KpiCard label="اعتبار مشتریان" value={moneyThousandLabel(customerLedger.totals.credit)} tone="success" />
             <KpiCard label="تعداد بدهکاران" value={f(debtorCount)} />
           </div>
           {customerLedger.totals.overdueReceivables > 0 && (
@@ -1517,11 +1538,11 @@ export default function CoffeeApp() {
           )}
           <div className="card table debtors-table">
             <div className="table-heading">
-              <div><h2>مانده به تفکیک مشتری</h2><p>مبالغ به میلیون تومان</p></div>
+              <div><h2>مانده به تفکیک مشتری</h2><p>همه مبالغ به هزار تومان</p></div>
             </div>
             <div className="scroll">
               <table>
-                <thead><tr><th>مشتری</th><th>مانده بدهی</th><th>چک نزد ما</th><th>بدون پوشش</th><th>اعتبار</th><th>قدیمی‌ترین فاکتور باز</th><th>وضعیت</th><th>عملیات</th></tr></thead>
+                <thead><tr><th>مشتری</th><th>مانده بدهی (هزار تومان)</th><th>چک نزد ما</th><th>بدون پوشش</th><th>اعتبار</th><th>قدیمی‌ترین فاکتور باز</th><th>وضعیت</th><th>عملیات</th></tr></thead>
                 <tbody>
                   {activeCustomers.length ? activeCustomers.map((customer: R) => {
                     const status = customer.overdueDebt > 0
@@ -1534,10 +1555,10 @@ export default function CoffeeApp() {
                     return (
                       <tr key={customer.key}>
                         <td><b>{customer.customer}</b></td>
-                        <td className={customer.debt > 0 ? "money-negative" : ""}>{fm(customer.debt)}</td>
-                        <td>{fm(customer.pendingChecks)}</td>
-                        <td>{fm(customer.uncoveredDebt)}</td>
-                        <td className={customer.credit > 0 ? "money-positive" : ""}>{fm(customer.credit)}</td>
+                        <td className={customer.debt > 0 ? "money-negative" : ""}>{fMoneyThousand(customer.debt)}</td>
+                        <td>{fMoneyThousand(customer.pendingChecks)}</td>
+                        <td>{fMoneyThousand(customer.uncoveredDebt)}</td>
+                        <td className={customer.credit > 0 ? "money-positive" : ""}>{fMoneyThousand(customer.credit)}</td>
                         <td>{customer.oldestOpenDate ? toFaDate(customer.oldestOpenDate) : "—"}</td>
                         <td><span className={`debt-status ${customer.overdueDebt > 0 ? "overdue" : customer.debt > 0 ? "open" : "credit"}`}>{status}</span></td>
                         <td>
@@ -1569,7 +1590,7 @@ export default function CoffeeApp() {
                 ["۶۱ تا ۹۰ روز", customerLedger.totals.aging.overdue61To90],
                 ["بیش از ۹۰ روز", customerLedger.totals.aging.overdueOver90],
                 ["بدون سررسید", customerLedger.totals.aging.noDueDate],
-              ].map(([label, value]: any) => <KpiCard key={label} label={label} value={`${fm(value)} م.ت`} />)}
+              ].map(([label, value]: any) => <KpiCard key={label} label={label} value={moneyThousandLabel(value)} />)}
             </div>
           </div>
         </>
@@ -1632,7 +1653,7 @@ export default function CoffeeApp() {
             {receiptKpis.map(([label, value]: any) => (
               <div key={label}>
                 <span>{label}</span>
-                <b>{fm(value)} میلیون تومان</b>
+                <b>{moneyThousandLabel(value)}</b>
               </div>
             ))}
           </div>
@@ -1668,7 +1689,7 @@ export default function CoffeeApp() {
               toFaDate(x.date),
               x.customer,
               x.method,
-              `${fm(x.amount)} میلیون تومان`,
+              moneyThousandLabel(x.amount),
               rowActions("receipts", x),
             ])}
           />
@@ -1725,7 +1746,7 @@ export default function CoffeeApp() {
           rows={data.checks.map((x: R) => [
             toFaDate(x.receivedDate),
             x.customer,
-            `${fm(x.amount)} میلیون تومان`,
+            moneyThousandLabel(x.amount),
             toFaDate(x.due),
             <select
               key={`${x.id}-status`}
@@ -1781,9 +1802,9 @@ export default function CoffeeApp() {
       return (
         <>
           <div className="expense-kpis">
-            <KpiCard label="خرج امروز" value={`${fm(dayTotal)} میلیون تومان`} />
-            <KpiCard label="خرج هفته جاری" value={`${fm(weekTotal)} میلیون تومان`} />
-            <KpiCard label="خرج ماه شمسی" value={`${fm(monthTotal)} میلیون تومان`} />
+            <KpiCard label="خرج امروز" value={moneyThousandLabel(dayTotal)} />
+            <KpiCard label="خرج هفته جاری" value={moneyThousandLabel(weekTotal)} />
+            <KpiCard label="خرج ماه شمسی" value={moneyThousandLabel(monthTotal)} />
           </div>
           <div className="grid2 expense-overview">
             <Card title="ترکیب مخارج این ماه">
@@ -1791,7 +1812,7 @@ export default function CoffeeApp() {
                 {categoryTotals.map((row) => (
                   <div className="expense-bar" key={row.key}>
                     <span>{row.label}</span>
-                    <b>{fm(row.value)} م.ت</b>
+                    <b>{moneyThousandLabel(row.value)}</b>
                     <i style={{ width: `${(row.value / maxCategory) * 100}%` }} />
                   </div>
                 ))}
@@ -1810,7 +1831,7 @@ export default function CoffeeApp() {
           </div>
           <Crud
             title="ثبت هزینه‌های مشترک کسب‌وکار"
-            note="مبالغ این بخش بر حسب میلیون تومان‌اند و از سود مشترک کسب‌وکار کم می‌شوند. برداشت شخصی فقط در صفحه «برداشت شرکا» ثبت می‌شود."
+            note="همه مبالغ این بخش بر حسب هزار تومان‌اند و از سود مشترک کسب‌وکار کم می‌شوند. برداشت شخصی فقط در صفحه «برداشت شرکا» ثبت می‌شود."
             editing={editing?.collection === "expenses"}
             cancel={resetForm}
             fields={
@@ -1863,7 +1884,7 @@ export default function CoffeeApp() {
                 category !== EXPENSE_CATEGORIES.GREEN_BEAN_PURCHASE
                   ? "کاهش سود عملیاتی"
                   : "خرید موجودی؛ خارج از هزینه عملیاتی",
-                `${fm(x.amount)} میلیون تومان`,
+                moneyThousandLabel(x.amount),
                 rowActions("expenses", x, { ...x, category, owner }),
               ];
             })}
@@ -1918,11 +1939,11 @@ export default function CoffeeApp() {
       return (
         <>
           <div className="expense-kpis">
-            <KpiCard label="برداشت این ماه کاوه" value={`${fm(expenseSummary.month.kavehDeductions)} میلیون تومان`} />
-            <KpiCard label="برداشت این ماه توحید" value={`${fm(expenseSummary.month.tohidDeductions)} میلیون تومان`} />
+            <KpiCard label="برداشت این ماه کاوه" value={moneyThousandLabel(expenseSummary.month.kavehDeductions)} />
+            <KpiCard label="برداشت این ماه توحید" value={moneyThousandLabel(expenseSummary.month.tohidDeductions)} />
             <KpiCard
               label={`مانده تسویه شریک برای ${partnerSettlement.periodLabel}`}
-              value={`${fm(partnerSettlement.remaining)} میلیون تومان`}
+              value={moneyThousandLabel(partnerSettlement.remaining)}
               tone={partnerSettlement.remaining > 0 ? "warning" : "success"}
             />
           </div>
@@ -1932,11 +1953,11 @@ export default function CoffeeApp() {
               <span className="section-kicker">یادآوری اول ماه</span>
               <h2>تسویه {fm(partnerSettlement.rate)}٪ سود خالص {partnerSettlement.periodLabel}</h2>
               <p>
-                سود خالص: <b>{fm(partnerSettlement.netProfit)} م.ت</b> · مبلغ تعهد: <b>{fm(partnerSettlement.amountDue)} م.ت</b> · پرداخت‌شده: <b>{fm(partnerSettlement.amountPaid)} م.ت</b>
+                سود خالص: <b>{moneyThousandLabel(partnerSettlement.netProfit)}</b> · مبلغ تعهد: <b>{moneyThousandLabel(partnerSettlement.amountDue)}</b> · پرداخت‌شده: <b>{moneyThousandLabel(partnerSettlement.amountPaid)}</b>
               </p>
               <small>موعد محاسباتی: {toFaDate(partnerSettlement.dueDate)}. برداشت‌های شخصی در سود خالص این محاسبه وارد نمی‌شوند.</small>
             </div>
-            <strong>{partnerSettlement.amountDue <= 0 ? "برای ماه قبل پرداختی ندارید" : partnerSettlement.remaining > 0 ? `${fm(partnerSettlement.remaining)} م.ت باقی‌مانده` : "تسویه کامل"}</strong>
+            <strong>{partnerSettlement.amountDue <= 0 ? "برای ماه قبل پرداختی ندارید" : partnerSettlement.remaining > 0 ? `${moneyThousandLabel(partnerSettlement.remaining)} باقی‌مانده` : "تسویه کامل"}</strong>
           </div>
 
           <div className="grid2 partner-ledger-grid">
@@ -1971,7 +1992,7 @@ export default function CoffeeApp() {
               <p className="hint">مبلغ پیشنهادی برابر مانده تعهد ماه قبل است. پرداخت ناقص هم قابل ثبت و پیگیری است.</p>
               <form className="standalone-form" onSubmit={(event) => { event.preventDefault(); saveSettlement(); }}>
                 <JalaliDateInput label="تاریخ پرداخت" value={settlementForm.paymentDate || localIsoDate()} onChange={(value) => setSettlementForm({ ...settlementForm, paymentDate: value })} />
-                <MoneyInput label="مبلغ پرداخت" value={settlementForm.amount === "" ? partnerSettlement.remaining : settlementForm.amount} onValueChange={(value) => setSettlementForm({ ...settlementForm, amount: value })} unit="میلیون تومان" example="۱۲٫۵" />
+                <MoneyInput label="مبلغ پرداخت" value={Number(settlementForm.amount === "" ? partnerSettlement.remaining : settlementForm.amount) * 1000} onValueChange={(value) => setSettlementForm({ ...settlementForm, amount: value == null ? "" : value / 1000 })} unit="هزار تومان" example="۱۲٬۵۰۰" />
                 <label className="full-field">توضیح پرداخت<textarea required value={settlementForm.note || ""} onChange={(event) => setSettlementForm({ ...settlementForm, note: event.target.value })} placeholder={`مثلاً تسویه سهم شریک بابت ${partnerSettlement.periodLabel}`} /></label>
                 <div className="form-actions"><button disabled={!settlementEditingId && partnerSettlement.remaining <= 0}>{settlementEditingId ? "ثبت تغییرات" : "ثبت پرداخت"}</button>{settlementEditingId && <button type="button" className="secondary" onClick={resetSettlementForm}>انصراف</button>}</div>
               </form>
@@ -1983,7 +2004,7 @@ export default function CoffeeApp() {
             <div className="scroll"><table><thead><tr><th>تاریخ</th><th>شخص</th><th>بابت</th><th>قسط / مرجع</th><th>توضیحات</th><th>مبلغ</th><th>عملیات</th></tr></thead><tbody>
               {personalRows.length ? personalRows.map((row: R) => {
                 const owner = normalizeExpenseCategory(row.category) === EXPENSE_CATEGORIES.WITHDRAWAL_TOHID ? "tohid" : "kaveh";
-                return <tr key={row.id}><td>{toFaDate(row.date)}</td><td>{owner === "tohid" ? "توحید" : "کاوه"}</td><td>{row.title}</td><td>{row.installmentRef || "—"}</td><td>{row.note || "—"}</td><td>{fm(row.amount)} م.ت</td><td>{rowActions("expenses", row, { ...row, owner })}</td></tr>;
+                return <tr key={row.id}><td>{toFaDate(row.date)}</td><td>{owner === "tohid" ? "توحید" : "کاوه"}</td><td>{row.title}</td><td>{row.installmentRef || "—"}</td><td>{row.note || "—"}</td><td>{moneyThousandLabel(row.amount)}</td><td>{rowActions("expenses", row, { ...row, owner })}</td></tr>;
               }) : <tr><td className="empty-row" colSpan={7}>هنوز برداشت شخصی ثبت نشده است.</td></tr>}
             </tbody></table></div>
           </div>
@@ -1991,7 +2012,7 @@ export default function CoffeeApp() {
           <div className="card table">
             <div className="table-heading"><h2>سوابق پرداخت سهم شریک</h2><p>این پرداخت‌ها هزینه عملیاتی نیستند؛ تسویه سهم سود ماه قبل‌اند.</p></div>
             <div className="scroll"><table><thead><tr><th>ماه سود</th><th>تاریخ پرداخت</th><th>نرخ</th><th>مبنای سود</th><th>مبلغ</th><th>توضیح</th><th>عملیات</th></tr></thead><tbody>
-              {(data.partnerSettlements || []).length ? [...data.partnerSettlements].sort((a: R, b: R) => String(b.paymentDate || "").localeCompare(String(a.paymentDate || ""))).map((row: R) => <tr key={row.id}><td>{row.periodLabel || row.periodKey}</td><td>{toFaDate(row.paymentDate)}</td><td>{fm(row.rate)}٪</td><td>{fm(row.profitBase)} م.ت</td><td>{fm(row.amount)} م.ت</td><td>{row.note}</td><td><div className="row-actions"><button type="button" className="link" onClick={() => { setSettlementEditingId(String(row.id)); setSettlementForm({ ...row }); window.scrollTo({ top: 0, behavior: "smooth" }); }}>ویرایش</button><button type="button" className="link danger" onClick={() => { if (!confirm("این پرداخت شریک حذف شود؟ مانده تسویه دوباره محاسبه می‌شود.")) return; setData((current: R) => ({ ...current, partnerSettlements: (current.partnerSettlements || []).filter((item: R) => String(item.id) !== String(row.id)) })); if (settlementEditingId === String(row.id)) resetSettlementForm(); setMsg("پرداخت شریک حذف شد"); }}>حذف</button></div></td></tr>) : <tr><td className="empty-row" colSpan={7}>هنوز پرداختی برای سهم شریک ثبت نشده است.</td></tr>}
+              {(data.partnerSettlements || []).length ? [...data.partnerSettlements].sort((a: R, b: R) => String(b.paymentDate || "").localeCompare(String(a.paymentDate || ""))).map((row: R) => <tr key={row.id}><td>{row.periodLabel || row.periodKey}</td><td>{toFaDate(row.paymentDate)}</td><td>{fm(row.rate)}٪</td><td>{moneyThousandLabel(row.profitBase)}</td><td>{moneyThousandLabel(row.amount)}</td><td>{row.note}</td><td><div className="row-actions"><button type="button" className="link" onClick={() => { setSettlementEditingId(String(row.id)); setSettlementForm({ ...row }); window.scrollTo({ top: 0, behavior: "smooth" }); }}>ویرایش</button><button type="button" className="link danger" onClick={() => { if (!confirm("این پرداخت شریک حذف شود؟ مانده تسویه دوباره محاسبه می‌شود.")) return; setData((current: R) => ({ ...current, partnerSettlements: (current.partnerSettlements || []).filter((item: R) => String(item.id) !== String(row.id)) })); if (settlementEditingId === String(row.id)) resetSettlementForm(); setMsg("پرداخت شریک حذف شد"); }}>حذف</button></div></td></tr>) : <tr><td className="empty-row" colSpan={7}>هنوز پرداختی برای سهم شریک ثبت نشده است.</td></tr>}
             </tbody></table></div>
           </div>
         </>
@@ -3043,10 +3064,10 @@ export default function CoffeeApp() {
             ])}
             <MoneyInput
               label="مبلغ ارسال"
-              value={form.shippingCost ?? null}
-              onValueChange={(value) => setForm({ ...form, shippingCost: value })}
-              unit="میلیون تومان"
-              example="۱٫۵"
+              value={form.shippingCost == null ? null : Number(form.shippingCost) * 1000}
+              onValueChange={(value) => setForm({ ...form, shippingCost: value == null ? null : value / 1000 })}
+              unit="هزار تومان"
+              example="۱٬۵۰۰"
               required={false}
             />
             <div className="invoice-lines-editor full-field">
@@ -3063,14 +3084,14 @@ export default function CoffeeApp() {
                     <label>درجه رُست<select value={item.roastLevel || roastLevels[0]} onChange={(event) => setSaleItems(saleItems.map((row: R, rowIndex: number) => rowIndex === index ? { ...row, roastLevel: event.target.value } : row))}>{roastLevels.map((level) => <option key={level}>{level}</option>)}</select></label>
                     <label>وزن (کیلو)<input required type="number" min="0.001" step="any" value={item.kg ?? ""} onChange={(event) => setSaleItems(saleItems.map((row: R, rowIndex: number) => rowIndex === index ? { ...row, kg: event.target.value } : row))} /></label>
                     <label>قیمت هر کیلو<input readOnly value={`${fThousandToman(calculated.pricePerKg || 0)} هزار تومان`} /></label>
-                    <label>مبلغ ردیف<input readOnly value={`${fm(calculated.productTotal || 0)} میلیون تومان`} /></label>
+                    <label>مبلغ ردیف<input readOnly value={moneyThousandLabel(calculated.productTotal || 0)} /></label>
                     <small className={(Number(item.kg) || 0) > stock + (editingByProduct[item.product] || 0) ? "stock-error" : ""}>موجودی فعلی: {f(stock)} کیلو</small>
                     <button type="button" className="remove-line" disabled={saleItems.length === 1} onClick={() => setSaleItems(saleItems.filter((_: R, rowIndex: number) => rowIndex !== index))}>حذف ردیف</button>
                   </div>
                 );
               })}
               {data.products.length === 0 && <button type="button" className="product-create-shortcut" onClick={() => { resetForm(); setPage("محصولات و فرمول‌ها"); }}>ابتدا محصول را تعریف کنید</button>}
-              <div className="invoice-live-total"><span>{f(totalKg)} کیلو · {f(normalizedItems.length)} ردیف</span><strong>{fm(total)} میلیون تومان</strong></div>
+              <div className="invoice-live-total"><span>{f(totalKg)} کیلو · {f(normalizedItems.length)} ردیف</span><strong>{moneyThousandLabel(total)}</strong></div>
             </div>
           </>
         }
@@ -3129,14 +3150,14 @@ export default function CoffeeApp() {
           resetForm();
           setMsg("فروش و فاکتور ذخیره شد");
         }}
-        heads={["تاریخ", "سررسید", "مشتری", "اقلام", "وزن کل", "مبلغ", "فاکتور", "عملیات"]}
+        heads={["تاریخ", "سررسید", "مشتری", "اقلام", "وزن کل", "مبلغ (هزار تومان)", "فاکتور", "عملیات"]}
         rows={data.sales.map((x: R) => [
           toFaDate(x.date),
           x.dueDate ? toFaDate(x.dueDate) : "—",
           x.customer,
           getSaleItems(x).map((item: R) => `${item.product} (${f(item.kg)}kg)`).join(" + "),
           f(getSaleItems(x).reduce((sum: number, item: R) => sum + item.kg, 0)),
-          fm(x.total),
+          fMoneyThousand(x.total),
           <button className="link" key={x.id} onClick={() => invoice(x)}>
             مشاهده / اشتراک
           </button>,
@@ -3165,7 +3186,17 @@ export default function CoffeeApp() {
     setSelectedInvoice(x);
   }
   function Settings() {
-    const set = (k: string, v: any) =>
+    const paymentAccounts = getPaymentAccounts(data.settings),
+      setPaymentAccounts = (accounts: R[]) =>
+        setData((current: R) => ({
+          ...current,
+          settings: withPaymentAccounts(current.settings, accounts),
+        })),
+      updatePaymentAccount = (index: number, key: string, value: any) =>
+        setPaymentAccounts(paymentAccounts.map((account: R, accountIndex: number) =>
+          accountIndex === index ? { ...account, [key]: value } : account,
+        )),
+      set = (k: string, v: any) =>
         setData({ ...data, settings: { ...data.settings, [k]: v } }),
       keys: any = [
         ["businessFa", "نام فارسی"],
@@ -3173,10 +3204,6 @@ export default function CoffeeApp() {
         ["address", "آدرس"],
         ["phone1", "تلفن ۱"],
         ["phone2", "تلفن ۲"],
-        ["bank", "بانک"],
-        ["card", "شماره کارت"],
-        ["iban", "شبا"],
-        ["accountHolder", "صاحب حساب"],
         ["thanks", "متن تشکر"],
       ],
       numbers: any = [
@@ -3234,6 +3261,42 @@ export default function CoffeeApp() {
               />
             </label>
           ))}
+          <section className="payment-settings" aria-label="حساب‌های بانکی روی فاکتور">
+            <div className="payment-settings-head">
+              <div><h3>حساب‌های بانکی روی فاکتور</h3><p>هر حساب همراه با نام صاحب همان حساب در تصویر، PDF و اشتراک فاکتور نمایش داده می‌شود.</p></div>
+              <button
+                type="button"
+                onClick={() => setPaymentAccounts([
+                  ...paymentAccounts,
+                  {
+                    id: globalThis.crypto?.randomUUID?.() || `${Date.now()}-payment-account`,
+                    bank: "",
+                    card: "",
+                    iban: "",
+                    accountHolder: "",
+                    enabled: true,
+                    showOnInvoice: true,
+                  },
+                ])}
+              >＋ افزودن حساب</button>
+            </div>
+            {paymentAccounts.length ? paymentAccounts.map((account: R, index: number) => {
+              const cardComplete = String(account.card || "").length === 16,
+                ibanComplete = String(account.iban || "").length === 26;
+              return (
+                <div className="payment-settings-card" key={account.id || index}>
+                  <div className="payment-settings-title"><b>حساب {f(index + 1)}</b><button type="button" className="link danger" onClick={() => setPaymentAccounts(paymentAccounts.filter((_: R, accountIndex: number) => accountIndex !== index))}>حذف حساب</button></div>
+                  <label>بانک<input value={account.bank || ""} onChange={(event) => updatePaymentAccount(index, "bank", event.target.value)} /></label>
+                  <label>صاحب حساب<input value={account.accountHolder || ""} onChange={(event) => updatePaymentAccount(index, "accountHolder", event.target.value)} /></label>
+                  <label>شماره کارت<input dir="ltr" inputMode="numeric" value={account.card || ""} onChange={(event) => updatePaymentAccount(index, "card", event.target.value)} /></label>
+                  <label>شماره شبا<input dir="ltr" value={account.iban || ""} onChange={(event) => updatePaymentAccount(index, "iban", event.target.value)} /></label>
+                  <label className="payment-toggle"><input type="checkbox" checked={account.showOnInvoice !== false} onChange={(event) => updatePaymentAccount(index, "showOnInvoice", event.target.checked)} /> نمایش روی فاکتور</label>
+                  {cardComplete && <small className={isValidIranianCard(account.card) ? "good" : "bad"}>{isValidIranianCard(account.card) ? "شماره کارت معتبر است" : "شماره کارت از نظر checksum معتبر نیست"}</small>}
+                  {ibanComplete && <small className={isValidIranianIban(account.iban) ? "good" : "bad"}>{isValidIranianIban(account.iban) ? "شماره شبا معتبر است" : "شماره شبا از نظر checksum معتبر نیست"}</small>}
+                </div>
+              );
+            }) : <p className="hint">هنوز حسابی برای نمایش روی فاکتور ثبت نشده است.</p>}
+          </section>
           {numbers.map(([k, l]: string[]) => (
             <label key={k}>
               {l}
@@ -3467,12 +3530,12 @@ function PriceCard({ product, stock, comparison }: R) {
     </article>
   );
 }
-function S({ t, v, unit = "kg" }: R) {
+function S({ t, v, unit = "kg", money = false }: R) {
   return (
     <div className="stat">
       <span>{t}</span>
       <strong>
-        {f(v)} {unit}
+        {money ? moneyThousandLabel(v) : `${f(v)} ${unit}`}
       </strong>
     </div>
   );
@@ -3483,7 +3546,7 @@ function Rows({ r }: R) {
       {r.map((x: any[]) => (
         <div key={x[0]}>
           <span>{x[0]}</span>
-          <b>{fm(x[1])} میلیون تومان</b>
+          <b>{moneyThousandLabel(x[1])}</b>
         </div>
       ))}
     </div>

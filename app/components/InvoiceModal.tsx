@@ -3,6 +3,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toFaDate } from "./JalaliDateInput";
 import { getSaleItems } from "../lib/finance.mjs";
+import {
+  formatCardNumber,
+  formatIban,
+  getPaymentAccounts,
+  isValidIranianCard,
+  isValidIranianIban,
+} from "../lib/payment-accounts.mjs";
 
 type Row = Record<string, any>;
 
@@ -17,9 +24,9 @@ type InvoiceModalProps = {
   onClose: () => void;
 };
 
-const million = (value: number) =>
+const moneyThousand = (value: number) =>
   new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 3 }).format(
-    Number(value) || 0,
+    (Number(value) || 0) * 1000,
   );
 const kilograms = (value: number) =>
   new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 2 }).format(
@@ -105,7 +112,16 @@ export default function InvoiceModal({
   });
   const productTotal = Math.max(items.reduce((sum: number, item: Row) => sum + Number(item.productTotal || 0), 0), 0),
     prior = Math.max(Number(previousBalance) || 0, 0),
-    payable = Math.max(Number(totalPayable ?? prior + remaining) || 0, 0);
+    payable = Math.max(Number(totalPayable ?? prior + remaining) || 0, 0),
+    paymentAccounts = getPaymentAccounts(settings)
+      .map((account: Row) => ({
+        ...account,
+        card: isValidIranianCard(account.card) ? account.card : "",
+        iban: isValidIranianIban(account.iban) ? account.iban : "",
+      }))
+      .filter((account: Row) =>
+        account.enabled !== false && account.showOnInvoice !== false && (account.card || account.iban),
+      );
   const filename = `${invoiceNumber}.png`;
 
   useEffect(() => {
@@ -288,7 +304,7 @@ export default function InvoiceModal({
                     </td>
                     <td>{kilograms(item.kg)} کیلوگرم</td>
                     <td>{thousandToman(item.pricePerKg)} هزار تومان</td>
-                    <td>{million(item.productTotal)} میلیون تومان</td>
+                    <td>{moneyThousand(item.productTotal)} هزار تومان</td>
                   </tr>
                 ))}
                 {Number(invoice.shippingCost) > 0 && (
@@ -301,7 +317,7 @@ export default function InvoiceModal({
                     <td>—</td>
                     <td>
                       {invoice.shippingPayer === "با مشتری"
-                        ? `${million(invoice.shippingCost)} میلیون تومان`
+                        ? `${moneyThousand(invoice.shippingCost)} هزار تومان`
                         : "با فروشنده"}
                     </td>
                   </tr>
@@ -313,55 +329,51 @@ export default function InvoiceModal({
           <section className="invoice-summary" aria-label="جمع‌بندی فاکتور">
             <div>
               <span>جمع کالا</span>
-              <b>{million(productTotal)} میلیون تومان</b>
+              <b>{moneyThousand(productTotal)} هزار تومان</b>
             </div>
             {invoice.shippingPayer === "با مشتری" && Number(invoice.shippingCost) > 0 && (
               <div>
                 <span>ارسال</span>
-                <b>{million(invoice.shippingCost)} میلیون تومان</b>
+                <b>{moneyThousand(invoice.shippingCost)} هزار تومان</b>
               </div>
             )}
             <div className="invoice-total">
               <span>جمع نهایی</span>
-              <strong>{million(total)} میلیون تومان</strong>
+              <strong>{moneyThousand(total)} هزار تومان</strong>
             </div>
             <div>
               <span>پرداخت‌شده</span>
-              <b>{million(paid)} میلیون تومان</b>
+              <b>{moneyThousand(paid)} هزار تومان</b>
             </div>
             <div className={remaining > 0 ? "invoice-remaining" : ""}>
               <span>مانده همین فاکتور</span>
-              <b>{million(remaining)} میلیون تومان</b>
+              <b>{moneyThousand(remaining)} هزار تومان</b>
             </div>
             <div>
               <span>مانده قبلی / سایر فاکتورها</span>
-              <b>{million(prior)} میلیون تومان</b>
+              <b>{moneyThousand(prior)} هزار تومان</b>
             </div>
             <div className="invoice-payable">
               <span>کل مبلغ قابل پرداخت مشتری</span>
-              <strong>{million(payable)} میلیون تومان</strong>
+              <strong>{moneyThousand(payable)} هزار تومان</strong>
             </div>
           </section>
 
-          {(settings.card || settings.iban) && (
+          {paymentAccounts.length > 0 && (
             <section className="invoice-bank" aria-label="اطلاعات پرداخت">
-              <div>
+              <header>
                 <span>اطلاعات پرداخت</span>
-                <strong>{settings.bank || "حساب بانکی"}</strong>
+                <strong>یکی از حساب‌های زیر</strong>
+              </header>
+              <div className="invoice-bank-accounts">
+                {paymentAccounts.map((account: Row, index: number) => (
+                  <article className="invoice-bank-account" key={account.id || index}>
+                    <div><strong>{account.bank || "حساب بانکی"}</strong>{account.accountHolder && <small>به نام {account.accountHolder}</small>}</div>
+                    {account.card && <p><span>کارت</span><b dir="ltr">{formatCardNumber(account.card)}</b></p>}
+                    {account.iban && <p><span>شبا</span><b dir="ltr">{formatIban(account.iban)}</b></p>}
+                  </article>
+                ))}
               </div>
-              {settings.card && (
-                <p>
-                  <span>کارت</span>
-                  <b dir="ltr">{settings.card}</b>
-                </p>
-              )}
-              {settings.iban && (
-                <p>
-                  <span>شبا</span>
-                  <b dir="ltr">{settings.iban}</b>
-                </p>
-              )}
-              {settings.accountHolder && <small>به نام {settings.accountHolder}</small>}
             </section>
           )}
 
