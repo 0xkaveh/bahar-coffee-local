@@ -1,0 +1,174 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  buildCustomerLedger,
+  calculatePartnerBalances,
+  EXPENSE_CATEGORIES,
+  getExpenseEffect,
+  summarizeExpenses,
+} from "../app/lib/accounting.mjs";
+
+const close = (actual, expected) =>
+  assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
+
+test("keeps one customer's credit separate from another customer's debt", () => {
+  const ledger = buildCustomerLedger({
+    sales: [
+      { id: "a", date: "2026-07-01", customer: "A", total: 100 },
+      { id: "b", date: "2026-07-01", customer: "B", total: 100 },
+    ],
+    receipts: [
+      { id: "r1", date: "2026-07-02", customer: "A", amount: 200, method: "بانک" },
+    ],
+    checks: [],
+  });
+
+  close(ledger.totals.receivables, 100);
+  close(ledger.totals.credit, 100);
+  close(ledger.byCustomer["name:a"].debt, 0);
+  close(ledger.byCustomer["name:a"].credit, 100);
+  close(ledger.byCustomer["name:b"].debt, 100);
+});
+
+test("allocates partial receipts FIFO across only the same customer's invoices", () => {
+  const ledger = buildCustomerLedger({
+    sales: [
+      { id: 2, date: "2026-07-02", customerId: "a", customer: "A", total: 50 },
+      { id: 1, date: "2026-07-01", customerId: "a", customer: "A", total: 100 },
+      { id: 3, date: "2026-07-01", customerId: "b", customer: "B", total: 70 },
+    ],
+    receipts: [
+      { id: 1, date: "2026-07-03", customerId: "a", customer: "A", amount: 120, method: "نقدی" },
+    ],
+    checks: [],
+  });
+  const a = ledger.byCustomer["id:a"];
+
+  assert.equal(a.invoices[0].saleId, 1);
+  assert.equal(a.invoices[0].status, "paid");
+  close(a.invoices[1].paid, 20);
+  assert.equal(a.invoices[1].status, "partial");
+  close(a.debt, 30);
+  close(ledger.byCustomer["id:b"].debt, 70);
+});
+
+test("pending checks cover debt without paying it and cleared checks pay exactly once", () => {
+  const base = {
+    sales: [{ id: 1, date: "2026-07-01", customer: "A", total: 100 }],
+    receipts: [
+      { id: "check-copy", date: "2026-07-02", customer: "A", amount: 60, method: "چک" },
+    ],
+  };
+  const pending = buildCustomerLedger({
+    ...base,
+    checks: [
+      { id: "c1", receivedDate: "2026-07-02", due: "2026-07-20", customer: "A", amount: 60, status: "نزد ما" },
+    ],
+  });
+  close(pending.totals.receivables, 100);
+  close(pending.totals.pendingChecks, 60);
+  close(pending.totals.pendingCoverage, 60);
+  close(pending.totals.uncoveredReceivables, 40);
+
+  const cleared = buildCustomerLedger({
+    ...base,
+    checks: [
+      { id: "c1", receivedDate: "2026-07-02", clearedDate: "2026-07-04", customer: "A", amount: 60, status: "وصول‌شده" },
+      { id: "c1", receivedDate: "2026-07-02", clearedDate: "2026-07-04", customer: "A", amount: 60, status: "وصول‌شده" },
+    ],
+  });
+  close(cleared.totals.receivables, 40);
+  close(cleared.totals.pendingChecks, 0);
+  assert.equal(cleared.clearedEvents.length, 1);
+});
+
+test("reports invoice aging from dueDate and leaves legacy invoices in no-due-date", () => {
+  const ledger = buildCustomerLedger(
+    {
+      sales: [
+        { id: 1, date: "2026-06-01", dueDate: "2026-07-01", customer: "A", total: 10 },
+        { id: 2, date: "2026-06-01", dueDate: "2026-06-30", customer: "A", total: 20 },
+        { id: 3, date: "2026-07-01", customer: "A", total: 30 },
+      ],
+      receipts: [],
+      checks: [],
+    },
+    { asOf: "2026-07-31" },
+  );
+
+  close(ledger.totals.aging.overdue1To30, 10);
+  close(ledger.totals.aging.overdue31To60, 20);
+  close(ledger.totals.aging.noDueDate, 30);
+  close(ledger.totals.overdueReceivables, 30);
+});
+
+test("classifies business costs, owner draws, home purchases and inventory correctly", () => {
+  const linked = new Set(["p1"]);
+  close(
+    getExpenseEffect({ amount: 5, category: EXPENSE_CATEGORIES.WORKSHOP }).businessExpense,
+    5,
+  );
+  assert.deepEqual(
+    getExpenseEffect({ amount: 4, category: EXPENSE_CATEGORIES.WITHDRAWAL_KAVEH }).owner,
+    "kaveh",
+  );
+  close(
+    getExpenseEffect({ amount: 6, category: EXPENSE_CATEGORIES.HOME_PURCHASE, beneficiary: "توحید" }).ownerDeduction,
+    6,
+  );
+  const inventory = getExpenseEffect(
+    { amount: 20, category: EXPENSE_CATEGORIES.GREEN_BEAN_PURCHASE, purchaseId: "p1" },
+    { linkedPurchaseIds: linked },
+  );
+  close(inventory.businessExpense, 0);
+  close(inventory.inventoryPurchase, 0);
+  assert.equal(inventory.duplicateInventoryEntry, true);
+});
+
+test("summarizes day, Saturday-based week and Solar-Hijri month without double-counting green purchases", () => {
+  const summary = summarizeExpenses(
+    {
+      expenses: [
+        { id: 1, date: "2026-07-13", amount: 2, category: "workshop" },
+        { id: 2, date: "2026-07-12", amount: 3, category: "repairs" },
+        { id: 3, date: "2026-07-01", amount: 4, category: "withdrawal_kaveh" },
+        { id: 4, date: "2026-07-13", amount: 20, category: "green_bean_purchase", purchaseId: "p1" },
+      ],
+      purchases: [{ id: "p1", date: "2026-07-13", total: 20 }],
+    },
+    { asOf: "2026-07-13" },
+  );
+
+  close(summary.day.businessExpenses, 2);
+  close(summary.day.inventoryPurchases, 20);
+  close(summary.day.totalCashOutflow, 22);
+  close(summary.day.duplicateInventoryEntriesExcluded, 20);
+  close(summary.week.businessExpenses, 5);
+  close(summary.month.kavehDeductions, 4);
+});
+
+test("partner balances deduct business costs before split and personal draws after split", () => {
+  const balances = calculatePartnerBalances({
+    sales: [{ id: 1, date: "2026-07-01", total: 100, cogsTotal: 40 }],
+    purchases: [{ id: "p1", date: "2026-07-01", total: 20 }],
+    expenses: [
+      { date: "2026-07-01", amount: 10, category: "workshop" },
+      { date: "2026-07-01", amount: 5, category: "repairs" },
+      { date: "2026-07-01", amount: 2, category: "shipping" },
+      { date: "2026-07-01", amount: 4, category: "withdrawal_kaveh" },
+      { date: "2026-07-01", amount: 3, category: "withdrawal_tohid" },
+      { date: "2026-07-01", amount: 6, category: "home_purchase", beneficiary: "kaveh" },
+      { date: "2026-07-01", amount: 20, category: "green_bean_purchase", purchaseId: "p1" },
+    ],
+    settings: { partner: 0, split: 50 },
+  });
+
+  close(balances.businessExpenses, 17);
+  close(balances.businessProfit, 43);
+  close(balances.kavehEarned, 21.5);
+  close(balances.tohidEarned, 21.5);
+  close(balances.kavehDeductions, 10);
+  close(balances.tohidDeductions, 3);
+  close(balances.kavehBalance, 11.5);
+  close(balances.tohidBalance, 18.5);
+});

@@ -60,6 +60,63 @@ test("does not double count a check receipt and its cleared check", () => {
   assert.deepEqual(result.settledSaleIds, [1]);
 });
 
+test("does not let one customer's credit hide another customer's receivable", () => {
+  const result = calculateFinancials({
+    products: [], purchases: [], checks: [], expenses: [],
+    sales: [
+      { id: 1, date: "2026-01-01", customer: "A", total: 100, cogsTotal: 0 },
+      { id: 2, date: "2026-01-01", customer: "B", total: 100, cogsTotal: 0 },
+    ],
+    receipts: [
+      { id: 1, date: "2026-01-02", customer: "A", amount: 200, method: "بانک" },
+    ],
+    settings: { partner: 0, split: 50 },
+  });
+  close(result.receivables, 100);
+  close(result.customerCredit, 100);
+  close(result.customerLedger.byCustomer["name:b"].debt, 100);
+});
+
+test("does not apply a period receipt for old debt to a newer period invoice", () => {
+  const data = {
+    products: [], purchases: [], checks: [], expenses: [],
+    sales: [
+      { id: "jan", date: "2026-01-10", customer: "A", total: 100, cogsTotal: 50 },
+      { id: "feb", date: "2026-02-10", customer: "A", total: 100, cogsTotal: 50 },
+    ],
+    receipts: [
+      { id: "feb-payment", date: "2026-02-15", customer: "A", amount: 100, method: "بانک" },
+    ],
+    settings: { partner: 0, split: 50 },
+  };
+  const february = calculateFinancials(data, {
+    from: "2026-02-01",
+    to: "2026-02-28",
+  });
+  assert.deepEqual(february.settledSaleIds, []);
+  close(february.distributable, 0);
+  close(february.receivables, 100);
+});
+
+test("excludes owner draws and green inventory purchases from operating expenses", () => {
+  const result = calculateFinancials({
+    products: [],
+    purchases: [{ id: "p1", date: "2026-01-01", total: 20 }],
+    sales: [{ id: 1, date: "2026-01-01", customer: "A", total: 100, cogsTotal: 40 }],
+    receipts: [{ id: 1, date: "2026-01-02", customer: "A", amount: 100, method: "بانک" }],
+    checks: [],
+    expenses: [
+      { date: "2026-01-01", amount: 10, category: "workshop" },
+      { date: "2026-01-01", amount: 5, category: "withdrawal_kaveh" },
+      { date: "2026-01-01", amount: 20, category: "green_bean_purchase", purchaseId: "p1" },
+    ],
+    settings: { partner: 0, split: 50 },
+  });
+  close(result.expenses, 10);
+  close(result.operatingProfit, 50);
+  close(result.partnerBalances.kavehDeductions, 5);
+});
+
 test("partial payment does not make an invoice distributable", () => {
   const result = calculateFinancials({
     products: [], purchases: [], checks: [], expenses: [],
@@ -130,7 +187,8 @@ test("applies the report date range to sales, receipts, checks and expenses", ()
     expenses: [{ date: "2026-02-02", amount: 2 }],
   }, { from: "2026-02-01", to: "2026-02-28" });
   close(result.revenue, 20); close(result.clearedCash, 20); close(result.expenses, 2);
-  close(result.pendingChecks, 0); close(result.distributable, 10);
+  close(result.pendingChecks, 0); close(result.distributable, 0);
+  close(result.receivables, 10);
 });
 
 test("reconstructs stock against the latest production and flags ten percent inclusively", () => {

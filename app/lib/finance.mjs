@@ -1,3 +1,9 @@
+import {
+  buildCustomerLedger,
+  calculatePartnerBalances,
+  getExpenseEffect,
+} from "./accounting.mjs";
+
 const n = (value) => {
   const number = Number(value);
   return Number.isFinite(number) ? number : 0;
@@ -453,9 +459,18 @@ export function calculateFinancials(data, { from, to } = {}) {
 
   const revenue = sales.reduce((sum, sale) => sum + sale._revenue, 0);
   const cogs = sales.reduce((sum, sale) => sum + sale._cogs, 0);
-  const expenses = (data.expenses || [])
-    .filter((expense) => inRange(expense.date, from, to))
-    .reduce((sum, expense) => sum + n(expense.amount), 0);
+  const linkedPurchaseIds = new Set(
+      (data.purchases || [])
+        .filter((purchase) => purchase.id != null)
+        .map((purchase) => String(purchase.id)),
+    ),
+    expenses = (data.expenses || [])
+      .filter((expense) => inRange(expense.date, from, to))
+      .reduce(
+        (sum, expense) =>
+          sum + getExpenseEffect(expense, { linkedPurchaseIds }).businessExpense,
+        0,
+      );
   const clearedCash = clearedEvents.reduce((sum, event) => sum + event.amount, 0);
   const pendingChecks = (data.checks || [])
     .filter((check) => {
@@ -463,9 +478,15 @@ export function calculateFinancials(data, { from, to } = {}) {
       return isPendingCheck(check.status) && inRange(date, from, to);
     })
     .reduce((sum, check) => sum + Math.max(n(check.amount), 0), 0);
-  const settledSales = sales.filter(
-    (sale) => sale._revenue > 0 && sale._allocated + 1e-9 >= sale._revenue,
-  );
+  const customerLedger = buildCustomerLedger(data, { asOf: to }),
+    settledSaleIds = new Set(
+      customerLedger.invoices
+        .filter((invoice) => invoice.total > 0 && invoice.open <= 1e-9)
+        .map((invoice) => String(invoice.saleId)),
+    ),
+    settledSales = sales.filter(
+      (sale) => sale._revenue > 0 && settledSaleIds.has(String(sale.id)),
+    );
   const settledRevenue = settledSales.reduce((sum, sale) => sum + sale._revenue, 0);
   const settledCogs = settledSales.reduce((sum, sale) => sum + sale._cogs, 0);
   const distributable = Math.max(settledRevenue - settledCogs - expenses, 0);
@@ -475,6 +496,12 @@ export function calculateFinancials(data, { from, to } = {}) {
   const remainder = Math.max(distributable - partnerShare, 0);
   const ownerShare = remainder * ownerRate;
   const brotherShare = remainder - ownerShare;
+  const partnerBalances = calculatePartnerBalances(data, {
+    from,
+    to,
+    revenue,
+    cogs,
+  });
 
   return {
     revenue,
@@ -483,7 +510,12 @@ export function calculateFinancials(data, { from, to } = {}) {
     expenses,
     operatingProfit: revenue - cogs - expenses,
     clearedCash,
-    receivables: Math.max(revenue - clearedCash, 0),
+    receivables: customerLedger.totals.receivables,
+    customerCredit: customerLedger.totals.credit,
+    pendingCheckCoverage: customerLedger.totals.pendingCoverage,
+    uncoveredReceivables: customerLedger.totals.uncoveredReceivables,
+    overdueReceivables: customerLedger.totals.overdueReceivables,
+    customerLedger,
     pendingChecks,
     settledRevenue,
     settledCogs,
@@ -492,6 +524,7 @@ export function calculateFinancials(data, { from, to } = {}) {
     remainder,
     ownerShare,
     brotherShare,
+    partnerBalances,
     settledSaleIds: settledSales.map((sale) => sale.id),
   };
 }

@@ -1,0 +1,552 @@
+import { toGregorian, toJalaali } from "jalaali-js";
+
+const n = (value) => {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : 0;
+};
+
+const amountMillion = (row, millionKey = "amount", tomanKey = "amountToman") =>
+  row?.[tomanKey] != null ? n(row[tomanKey]) / 1e6 : n(row?.[millionKey]);
+
+const saleTotalMillion = (sale) =>
+  sale?.totalToman != null ? n(sale.totalToman) / 1e6 : n(sale?.total);
+
+const purchaseTotalMillion = (purchase) =>
+  purchase?.totalToman != null
+    ? n(purchase.totalToman) / 1e6
+    : n(purchase?.total);
+
+const normalizeText = (value) =>
+  String(value || "")
+    .replace(/\u200c/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+
+const validDate = (value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value || ""));
+const inRange = (date, from, to) =>
+  (!from || String(date || "") >= from) && (!to || String(date || "") <= to);
+
+const customerKey = (row) =>
+  row?.customerId != null && String(row.customerId).trim()
+    ? `id:${String(row.customerId)}`
+    : `name:${normalizeText(row?.customer) || "بدون مشتری"}`;
+
+const compareEvents = (a, b) =>
+  String(a.date || "").localeCompare(String(b.date || "")) ||
+  String(a.id ?? "").localeCompare(String(b.id ?? ""), "en", {
+    numeric: true,
+  }) ||
+  a.index - b.index;
+
+const isCheckMethod = (method) => {
+  const value = normalizeText(method);
+  return value === "check" || value.includes("چک");
+};
+
+const isClearedCheck = (status) =>
+  ["cleared", "cashed", "وصولشده", "وصول شده"].includes(
+    normalizeText(status),
+  );
+
+const isPendingCheck = (status) =>
+  ["pending", "received", "deposited", "نزد ما", "در انتظار وصول"].includes(
+    normalizeText(status),
+  );
+
+const dateDiffDays = (later, earlier) => {
+  if (!validDate(later) || !validDate(earlier)) return null;
+  const difference =
+    new Date(`${later}T00:00:00Z`).getTime() -
+    new Date(`${earlier}T00:00:00Z`).getTime();
+  return Math.floor(difference / 86_400_000);
+};
+
+const agingBucket = (invoice, asOf) => {
+  if (!validDate(invoice.dueDate)) return "noDueDate";
+  const days = dateDiffDays(asOf, invoice.dueDate);
+  if (days == null || days <= 0) return "current";
+  if (days <= 30) return "overdue1To30";
+  if (days <= 60) return "overdue31To60";
+  if (days <= 90) return "overdue61To90";
+  return "overdueOver90";
+};
+
+/**
+ * Builds a lifetime/as-of customer ledger. Cleared funds are allocated FIFO
+ * only within the same customer; excess funds remain customer credit and can
+ * never hide another customer's debt. Pending checks cover open invoices for
+ * visibility but do not count as payment until cleared.
+ *
+ * All returned monetary values retain the legacy app unit: million tomans.
+ */
+export function buildCustomerLedger(data, { asOf } = {}) {
+  const cutoff = validDate(asOf) ? asOf : null;
+  const invoices = (data?.sales || [])
+    .filter((sale) => !cutoff || !validDate(sale.date) || sale.date <= cutoff)
+    .map((sale, index) => ({
+      id: sale.id ?? `legacy-sale-${index}`,
+      saleId: sale.id ?? `legacy-sale-${index}`,
+      customerKey: customerKey(sale),
+      customerId: sale.customerId ?? null,
+      customer: sale.customer || "بدون مشتری",
+      date: sale.date || "",
+      dueDate: sale.dueDate || sale.paymentDueDate || "",
+      total: Math.max(saleTotalMillion(sale), 0),
+      paid: 0,
+      pendingCoverage: 0,
+      index,
+    }))
+    .sort(compareEvents);
+
+  const clearedEvents = [];
+  const pendingEvents = [];
+  const seen = new Set();
+  const addEvent = (target, event, kind) => {
+    const key = `${kind}:${String(event.id)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    target.push(event);
+  };
+
+  for (const [index, receipt] of (data?.receipts || []).entries()) {
+    if (isCheckMethod(receipt.method)) continue;
+    const date = receipt.date || "";
+    if (cutoff && validDate(date) && date > cutoff) continue;
+    addEvent(
+      clearedEvents,
+      {
+        id: receipt.id ?? `legacy-receipt-${index}`,
+        customerKey: customerKey(receipt),
+        customerId: receipt.customerId ?? null,
+        customer: receipt.customer || "بدون مشتری",
+        amount: Math.max(amountMillion(receipt), 0),
+        date,
+        index,
+        source: "receipt",
+      },
+      "receipt",
+    );
+  }
+
+  for (const [index, check] of (data?.checks || []).entries()) {
+    const clearedDate =
+      check.clearedDate || check.date || check.receivedDate || check.due || "";
+    const receivedDate = check.receivedDate || check.date || check.due || "";
+    if (isClearedCheck(check.status)) {
+      if (cutoff && validDate(clearedDate) && clearedDate > cutoff) continue;
+      addEvent(
+        clearedEvents,
+        {
+          id: check.id ?? `legacy-check-${index}`,
+          customerKey: customerKey(check),
+          customerId: check.customerId ?? null,
+          customer: check.customer || "بدون مشتری",
+          amount: Math.max(amountMillion(check), 0),
+          date: clearedDate,
+          index,
+          source: "check",
+        },
+        "check",
+      );
+    } else if (isPendingCheck(check.status)) {
+      if (cutoff && validDate(receivedDate) && receivedDate > cutoff) continue;
+      addEvent(
+        pendingEvents,
+        {
+          id: check.id ?? `legacy-check-${index}`,
+          customerKey: customerKey(check),
+          customerId: check.customerId ?? null,
+          customer: check.customer || "بدون مشتری",
+          amount: Math.max(amountMillion(check), 0),
+          date: receivedDate,
+          dueDate: check.due || "",
+          index,
+          source: "check",
+        },
+        "pending-check",
+      );
+    }
+  }
+
+  clearedEvents.sort(compareEvents);
+  pendingEvents.sort(compareEvents);
+
+  const creditByCustomer = new Map();
+  for (const event of clearedEvents) {
+    let remaining = event.amount;
+    for (const invoice of invoices) {
+      if (remaining <= 0) break;
+      if (invoice.customerKey !== event.customerKey) continue;
+      const open = Math.max(invoice.total - invoice.paid, 0);
+      const allocated = Math.min(open, remaining);
+      invoice.paid += allocated;
+      remaining -= allocated;
+    }
+    if (remaining > 0)
+      creditByCustomer.set(
+        event.customerKey,
+        (creditByCustomer.get(event.customerKey) || 0) + remaining,
+      );
+  }
+
+  const pendingUnusedByCustomer = new Map();
+  for (const event of pendingEvents) {
+    let remaining = event.amount;
+    for (const invoice of invoices) {
+      if (remaining <= 0) break;
+      if (invoice.customerKey !== event.customerKey) continue;
+      const uncovered = Math.max(
+        invoice.total - invoice.paid - invoice.pendingCoverage,
+        0,
+      );
+      const allocated = Math.min(uncovered, remaining);
+      invoice.pendingCoverage += allocated;
+      remaining -= allocated;
+    }
+    if (remaining > 0)
+      pendingUnusedByCustomer.set(
+        event.customerKey,
+        (pendingUnusedByCustomer.get(event.customerKey) || 0) + remaining,
+      );
+  }
+
+  const effectiveAsOf = cutoff || new Date().toISOString().slice(0, 10);
+  const agingTemplate = () => ({
+    current: 0,
+    overdue1To30: 0,
+    overdue31To60: 0,
+    overdue61To90: 0,
+    overdueOver90: 0,
+    noDueDate: 0,
+  });
+  const byCustomerMap = new Map();
+  const ensureCustomer = (row) => {
+    if (!byCustomerMap.has(row.customerKey))
+      byCustomerMap.set(row.customerKey, {
+        key: row.customerKey,
+        customerId: row.customerId ?? null,
+        customer: row.customer || "بدون مشتری",
+        invoices: [],
+        debt: 0,
+        credit: creditByCustomer.get(row.customerKey) || 0,
+        pendingChecks: 0,
+        pendingCoverage: 0,
+        uncoveredDebt: 0,
+        overdueDebt: 0,
+        oldestOpenDate: null,
+        aging: agingTemplate(),
+      });
+    return byCustomerMap.get(row.customerKey);
+  };
+
+  for (const invoice of invoices) {
+    const open = Math.max(invoice.total - invoice.paid, 0);
+    const uncovered = Math.max(open - invoice.pendingCoverage, 0);
+    const daysPastDue = validDate(invoice.dueDate)
+      ? Math.max(dateDiffDays(effectiveAsOf, invoice.dueDate) || 0, 0)
+      : null;
+    const bucket = agingBucket(invoice, effectiveAsOf);
+    const status = open <= 1e-9 ? "paid" : invoice.paid > 0 ? "partial" : "unpaid";
+    const result = {
+      ...invoice,
+      open,
+      uncovered,
+      status,
+      daysPastDue,
+      agingBucket: bucket,
+    };
+    const customer = ensureCustomer(invoice);
+    customer.invoices.push(result);
+    customer.debt += open;
+    customer.pendingCoverage += invoice.pendingCoverage;
+    customer.uncoveredDebt += uncovered;
+    customer.aging[bucket] += open;
+    if (daysPastDue > 0) customer.overdueDebt += open;
+    if (open > 1e-9 && (!customer.oldestOpenDate || invoice.date < customer.oldestOpenDate))
+      customer.oldestOpenDate = invoice.date || null;
+  }
+
+  for (const event of [...clearedEvents, ...pendingEvents]) ensureCustomer(event);
+  for (const customer of byCustomerMap.values()) {
+    customer.credit = creditByCustomer.get(customer.key) || 0;
+    customer.pendingChecks = pendingEvents
+      .filter((event) => event.customerKey === customer.key)
+      .reduce((sum, event) => sum + event.amount, 0);
+    customer.pendingUnallocated = pendingUnusedByCustomer.get(customer.key) || 0;
+  }
+
+  const customers = [...byCustomerMap.values()].sort(
+    (a, b) => b.debt - a.debt || String(a.customer).localeCompare(String(b.customer), "fa"),
+  );
+  const finalInvoices = customers.flatMap((customer) => customer.invoices);
+  const totals = customers.reduce(
+    (result, customer) => {
+      result.receivables += customer.debt;
+      result.credit += customer.credit;
+      result.pendingChecks += customer.pendingChecks;
+      result.pendingCoverage += customer.pendingCoverage;
+      result.uncoveredReceivables += customer.uncoveredDebt;
+      result.overdueReceivables += customer.overdueDebt;
+      for (const key of Object.keys(result.aging))
+        result.aging[key] += customer.aging[key];
+      return result;
+    },
+    {
+      receivables: 0,
+      credit: 0,
+      pendingChecks: 0,
+      pendingCoverage: 0,
+      uncoveredReceivables: 0,
+      overdueReceivables: 0,
+      aging: agingTemplate(),
+    },
+  );
+
+  return {
+    asOf: effectiveAsOf,
+    invoices: finalInvoices,
+    customers,
+    byCustomer: Object.fromEntries(customers.map((customer) => [customer.key, customer])),
+    clearedEvents,
+    pendingEvents,
+    totals,
+  };
+}
+
+export const EXPENSE_CATEGORIES = Object.freeze({
+  WITHDRAWAL_KAVEH: "withdrawal_kaveh",
+  WITHDRAWAL_TOHID: "withdrawal_tohid",
+  WORKSHOP: "workshop",
+  REPAIRS: "repairs",
+  HOME_PURCHASE: "home_purchase",
+  GREEN_BEAN_PURCHASE: "green_bean_purchase",
+  SHIPPING: "shipping",
+  OTHER_BUSINESS: "other_business",
+});
+
+const categoryAliases = new Map([
+  ["برداشت کاوه", EXPENSE_CATEGORIES.WITHDRAWAL_KAVEH],
+  ["برداشت توحید", EXPENSE_CATEGORIES.WITHDRAWAL_TOHID],
+  ["هزینه های کارگاه", EXPENSE_CATEGORIES.WORKSHOP],
+  ["هزینه‌های کارگاه", EXPENSE_CATEGORIES.WORKSHOP],
+  ["کارگاه", EXPENSE_CATEGORIES.WORKSHOP],
+  ["تعمیرات", EXPENSE_CATEGORIES.REPAIRS],
+  ["خریدهای منزل", EXPENSE_CATEGORIES.HOME_PURCHASE],
+  ["خرید منزل", EXPENSE_CATEGORIES.HOME_PURCHASE],
+  ["خرید دان سبز قهوه", EXPENSE_CATEGORIES.GREEN_BEAN_PURCHASE],
+  ["خرید دانه سبز قهوه", EXPENSE_CATEGORIES.GREEN_BEAN_PURCHASE],
+  ["ارسال", EXPENSE_CATEGORIES.SHIPPING],
+]);
+
+export function normalizeExpenseCategory(category) {
+  const raw = String(category || "").trim();
+  if (Object.values(EXPENSE_CATEGORIES).includes(raw)) return raw;
+  return categoryAliases.get(raw) || EXPENSE_CATEGORIES.OTHER_BUSINESS;
+}
+
+export function getExpenseEffect(expense, { linkedPurchaseIds = new Set() } = {}) {
+  const category = normalizeExpenseCategory(expense?.category),
+    amount = Math.max(amountMillion(expense), 0),
+    ownerRaw = normalizeText(
+      expense?.ownerId || expense?.owner || expense?.beneficiary,
+    ),
+    owner =
+      category === EXPENSE_CATEGORIES.WITHDRAWAL_KAVEH || ownerRaw === "kaveh" || ownerRaw === "کاوه"
+        ? "kaveh"
+        : category === EXPENSE_CATEGORIES.WITHDRAWAL_TOHID || ownerRaw === "tohid" || ownerRaw === "توحید"
+          ? "tohid"
+          : null,
+    duplicateInventoryEntry =
+      category === EXPENSE_CATEGORIES.GREEN_BEAN_PURCHASE &&
+      expense?.purchaseId != null &&
+      linkedPurchaseIds.has(String(expense.purchaseId));
+
+  if (
+    category === EXPENSE_CATEGORIES.WITHDRAWAL_KAVEH ||
+    category === EXPENSE_CATEGORIES.WITHDRAWAL_TOHID ||
+    category === EXPENSE_CATEGORIES.HOME_PURCHASE
+  )
+    return {
+      category,
+      amount,
+      businessExpense: 0,
+      owner,
+      ownerDeduction: owner ? amount : 0,
+      unassignedPersonal: owner ? 0 : amount,
+      inventoryPurchase: 0,
+      duplicateInventoryEntry: false,
+    };
+
+  if (category === EXPENSE_CATEGORIES.GREEN_BEAN_PURCHASE)
+    return {
+      category,
+      amount,
+      businessExpense: 0,
+      owner: null,
+      ownerDeduction: 0,
+      unassignedPersonal: 0,
+      inventoryPurchase: duplicateInventoryEntry ? 0 : amount,
+      duplicateInventoryEntry,
+    };
+
+  return {
+    category,
+    amount,
+    businessExpense: amount,
+    owner: null,
+    ownerDeduction: 0,
+    unassignedPersonal: 0,
+    inventoryPurchase: 0,
+    duplicateInventoryEntry: false,
+  };
+}
+
+const periodBounds = (asOf) => {
+  const date = validDate(asOf) ? asOf : new Date().toISOString().slice(0, 10),
+    [year, month, day] = date.split("-").map(Number),
+    current = new Date(`${date}T00:00:00Z`),
+    weekStart = new Date(current);
+  weekStart.setUTCDate(current.getUTCDate() - ((current.getUTCDay() + 1) % 7));
+  const jalaali = toJalaali(year, month, day),
+    monthStartGregorian = toGregorian(jalaali.jy, jalaali.jm, 1),
+    monthStart = `${monthStartGregorian.gy}-${String(monthStartGregorian.gm).padStart(2, "0")}-${String(monthStartGregorian.gd).padStart(2, "0")}`;
+  return {
+    date,
+    day: { from: date, to: date },
+    week: { from: weekStart.toISOString().slice(0, 10), to: date },
+    month: { from: monthStart, to: date },
+  };
+};
+
+const emptyExpenseSummary = () => ({
+  totalCashOutflow: 0,
+  businessExpenses: 0,
+  kavehDeductions: 0,
+  tohidDeductions: 0,
+  unassignedPersonal: 0,
+  inventoryPurchases: 0,
+  duplicateInventoryEntriesExcluded: 0,
+  byCategory: {},
+});
+
+/** Returns day/week/Solar-Hijri-month expense and cash-outflow summaries. */
+export function summarizeExpenses(dataOrExpenses, { asOf } = {}) {
+  const data = Array.isArray(dataOrExpenses)
+      ? { expenses: dataOrExpenses, purchases: [] }
+      : dataOrExpenses || {},
+    expenses = data.expenses || [],
+    purchases = data.purchases || [],
+    linkedPurchaseIds = new Set(
+      purchases.filter((purchase) => purchase.id != null).map((purchase) => String(purchase.id)),
+    ),
+    bounds = periodBounds(asOf);
+
+  const summarize = ({ from, to }) => {
+    const result = emptyExpenseSummary();
+    for (const expense of expenses.filter((row) => inRange(row.date, from, to))) {
+      const effect = getExpenseEffect(expense, { linkedPurchaseIds });
+      result.businessExpenses += effect.businessExpense;
+      result.kavehDeductions += effect.owner === "kaveh" ? effect.ownerDeduction : 0;
+      result.tohidDeductions += effect.owner === "tohid" ? effect.ownerDeduction : 0;
+      result.unassignedPersonal += effect.unassignedPersonal;
+      result.inventoryPurchases += effect.inventoryPurchase;
+      if (effect.duplicateInventoryEntry)
+        result.duplicateInventoryEntriesExcluded += effect.amount;
+      else result.totalCashOutflow += effect.amount;
+      result.byCategory[effect.category] =
+        (result.byCategory[effect.category] || 0) +
+        (effect.duplicateInventoryEntry ? 0 : effect.amount);
+    }
+    for (const purchase of purchases.filter((row) => inRange(row.date, from, to))) {
+      const amount = Math.max(purchaseTotalMillion(purchase), 0);
+      result.inventoryPurchases += amount;
+      result.totalCashOutflow += amount;
+      result.byCategory[EXPENSE_CATEGORIES.GREEN_BEAN_PURCHASE] =
+        (result.byCategory[EXPENSE_CATEGORIES.GREEN_BEAN_PURCHASE] || 0) + amount;
+    }
+    return result;
+  };
+
+  return {
+    asOf: bounds.date,
+    bounds,
+    day: summarize(bounds.day),
+    week: summarize(bounds.week),
+    month: summarize(bounds.month),
+  };
+}
+
+/**
+ * Computes monthly/period partner balances. Owner withdrawals and personal
+ * home purchases reduce only that owner's balance, never business profit.
+ */
+export function calculatePartnerBalances(
+  data,
+  { from, to, revenue: revenueOverride, cogs: cogsOverride } = {},
+) {
+  const sales = (data?.sales || []).filter((sale) => inRange(sale.date, from, to)),
+    revenue = Number.isFinite(Number(revenueOverride))
+      ? Number(revenueOverride)
+      : sales.reduce((sum, sale) => sum + Math.max(saleTotalMillion(sale), 0), 0),
+    cogs = Number.isFinite(Number(cogsOverride))
+      ? Number(cogsOverride)
+      : sales.reduce(
+          (sum, sale) =>
+            sum +
+            (sale.cogsToman != null
+              ? Math.max(n(sale.cogsToman) / 1e6, 0)
+              : Math.max(n(sale.cogsTotal), 0)),
+          0,
+        ),
+    linkedPurchaseIds = new Set(
+      (data?.purchases || [])
+        .filter((purchase) => purchase.id != null)
+        .map((purchase) => String(purchase.id)),
+    );
+
+  let businessExpenses = 0,
+    kavehDeductions = 0,
+    tohidDeductions = 0,
+    unassignedPersonal = 0,
+    inventoryPurchasesExcluded = 0;
+  for (const expense of (data?.expenses || []).filter((row) =>
+    inRange(row.date, from, to),
+  )) {
+    const effect = getExpenseEffect(expense, { linkedPurchaseIds });
+    businessExpenses += effect.businessExpense;
+    if (effect.owner === "kaveh") kavehDeductions += effect.ownerDeduction;
+    if (effect.owner === "tohid") tohidDeductions += effect.ownerDeduction;
+    unassignedPersonal += effect.unassignedPersonal;
+    inventoryPurchasesExcluded += effect.inventoryPurchase;
+  }
+
+  const businessProfit = revenue - cogs - businessExpenses,
+    partnerRate = Math.min(Math.max(n(data?.settings?.partner), 0), 100) / 100,
+    partnerCommission = Math.max(businessProfit, 0) * partnerRate,
+    ownersPool = businessProfit - partnerCommission,
+    kavehRate = Math.min(Math.max(n(data?.settings?.split), 0), 100) / 100,
+    kavehEarned = ownersPool * kavehRate,
+    tohidEarned = ownersPool - kavehEarned,
+    kavehBalance = kavehEarned - kavehDeductions,
+    tohidBalance = tohidEarned - tohidDeductions;
+
+  return {
+    revenue,
+    cogs,
+    businessExpenses,
+    businessProfit,
+    partnerRate,
+    partnerCommission,
+    ownersPool,
+    kavehRate,
+    kavehEarned,
+    tohidEarned,
+    kavehDeductions,
+    tohidDeductions,
+    kavehBalance,
+    tohidBalance,
+    unassignedPersonal,
+    inventoryPurchasesExcluded,
+  };
+}

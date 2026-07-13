@@ -1,0 +1,362 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { toFaDate } from "./JalaliDateInput";
+
+type Row = Record<string, any>;
+
+type InvoiceModalProps = {
+  invoice: Row;
+  settings: Row;
+  products?: Row[];
+  paidAmount?: number;
+  remainingAmount?: number;
+  onClose: () => void;
+};
+
+const million = (value: number) =>
+  new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 3 }).format(
+    Number(value) || 0,
+  );
+const kilograms = (value: number) =>
+  new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 2 }).format(
+    Number(value) || 0,
+  );
+const thousandToman = (value: number) =>
+  new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 3 }).format(
+    (Number(value) || 0) / 1000,
+  );
+
+const stableHash = (value: string) => {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36).toUpperCase().padStart(6, "0").slice(-6);
+};
+
+export const getInvoiceNumber = (invoice: Row) => {
+  const date = String(invoice.date || "0000-00-00").replace(/-/g, "");
+  const identity = String(
+    invoice.invoiceNumber ||
+      invoice.id ||
+      `${invoice.date}|${invoice.customer}|${invoice.product}|${invoice.total}`,
+  );
+  return invoice.invoiceNumber || `BH-${date}-${stableHash(identity)}`;
+};
+
+const downloadUrl = (url: string, filename: string) => {
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+};
+
+export default function InvoiceModal({
+  invoice,
+  settings,
+  products = [],
+  paidAmount,
+  remainingAmount,
+  onClose,
+}: InvoiceModalProps) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const sheetRef = useRef<HTMLElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const invoiceNumber = useMemo(() => getInvoiceNumber(invoice), [invoice]);
+  const total = Math.max(Number(invoice.total) || 0, 0);
+  const paid = Math.min(
+    Math.max(
+      Number(
+        paidAmount ??
+          invoice.paidAmount ??
+          invoice.allocatedAmount ??
+          invoice._allocated ??
+          0,
+      ) || 0,
+      0,
+    ),
+    total,
+  );
+  const remaining = Math.max(
+    Number(remainingAmount ?? invoice.remainingAmount ?? total - paid) || 0,
+    0,
+  );
+  const status =
+    remaining <= 0.000001
+      ? "تسویه‌شده"
+      : paid > 0
+        ? "پرداخت بخشی"
+        : "پرداخت‌نشده";
+  const statusClass =
+    remaining <= 0.000001 ? "paid" : paid > 0 ? "partial" : "unpaid";
+  const pricePerKg =
+    Number(invoice.pricePerKg) ||
+    Number(products.find((product) => product.name === invoice.product)?.price) ||
+    0;
+  const productTotal = Math.max(
+    Number(invoice.productTotal ?? total - (invoice.shippingPayer === "با مشتری" ? invoice.shippingCost : 0)) ||
+      0,
+    0,
+  );
+  const filename = `${invoiceNumber}.png`;
+
+  useEffect(() => {
+    const previousFocus = document.activeElement as HTMLElement | null;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    closeRef.current?.focus();
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+        return;
+      }
+      if (event.key !== "Tab" || !dialogRef.current) return;
+      const focusable = Array.from(
+        dialogRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      document.body.style.overflow = previousOverflow;
+      previousFocus?.focus();
+    };
+  }, [onClose]);
+
+  const createPng = async () => {
+    if (!sheetRef.current) throw new Error("INVOICE_NOT_READY");
+    if (document.fonts?.ready) await document.fonts.ready;
+    const { toPng } = await import("html-to-image");
+    return toPng(sheetRef.current, {
+      pixelRatio: 2,
+      cacheBust: true,
+      backgroundColor: "#ffffff",
+    });
+  };
+
+  const downloadPng = async () => {
+    setBusy(true);
+    setMessage("");
+    try {
+      downloadUrl(await createPng(), filename);
+      setMessage("تصویر فاکتور دانلود شد.");
+    } catch {
+      setMessage("ساخت تصویر فاکتور ناموفق بود؛ دوباره تلاش کنید.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const sharePng = async () => {
+    setBusy(true);
+    setMessage("");
+    try {
+      const url = await createPng();
+      const blob = await (await fetch(url)).blob();
+      const file = new File([blob], filename, { type: "image/png" });
+      if (navigator.share && navigator.canShare?.({ files: [file] })) {
+        await navigator.share({
+          files: [file],
+          title: `فاکتور ${invoiceNumber}`,
+          text: `${settings.businessFa || "قهوه بحار"} — ${invoice.customer || "مشتری"}`,
+        });
+        setMessage("فاکتور برای اشتراک آماده شد.");
+      } else {
+        downloadUrl(url, filename);
+        setMessage("اشتراک مستقیم پشتیبانی نمی‌شود؛ تصویر دانلود شد.");
+      }
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError")
+        setMessage("اشتراک لغو شد.");
+      else setMessage("اشتراک مستقیم ناموفق بود؛ از گزینه دانلود تصویر استفاده کنید.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      className="invoice-modal"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div
+        className="invoice-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="invoice-title"
+        ref={dialogRef}
+      >
+        <div className="invoice-actions no-print">
+          <button ref={closeRef} type="button" onClick={onClose}>
+            بستن
+          </button>
+          <span className="invoice-action-spacer" />
+          <button type="button" disabled={busy} onClick={() => window.print()}>
+            چاپ / PDF
+          </button>
+          <button type="button" disabled={busy} onClick={downloadPng}>
+            {busy ? "در حال ساخت…" : "دانلود تصویر"}
+          </button>
+          <button className="primary" type="button" disabled={busy} onClick={sharePng}>
+            اشتراک
+          </button>
+        </div>
+        {message && (
+          <p className="invoice-action-message no-print" aria-live="polite">
+            {message}
+          </p>
+        )}
+        <article className="invoice-sheet" ref={sheetRef}>
+          <header className="invoice-brand">
+            <div>
+              <img src="./bahar-coffee-logo.png" alt="نشان قهوه بحار" />
+              <div>
+                <h2 id="invoice-title">{settings.businessFa || "قهوه بحار"}</h2>
+                <b dir="ltr">{settings.businessEn || "BAHAR COFFEE"}</b>
+              </div>
+            </div>
+            <div className="invoice-identity">
+              <span>فاکتور فروش</span>
+              <strong dir="ltr">{invoiceNumber}</strong>
+              <small>{toFaDate(invoice.date)}</small>
+            </div>
+          </header>
+
+          <section className="invoice-parties" aria-label="اطلاعات فروشنده و مشتری">
+            <div>
+              <span>فروشنده</span>
+              <strong>{settings.businessFa || "قهوه بحار"}</strong>
+              {settings.address && <p>{settings.address}</p>}
+              {(settings.phone1 || settings.phone2) && (
+                <p dir="ltr">{[settings.phone1, settings.phone2].filter(Boolean).join(" · ")}</p>
+              )}
+            </div>
+            <div>
+              <span>خریدار</span>
+              <strong>{invoice.customer || "—"}</strong>
+              {invoice.address && <p>{invoice.address}</p>}
+              {invoice.roastLevel && <p>درجه رُست: {invoice.roastLevel}</p>}
+            </div>
+          </section>
+
+          <div className="invoice-status-line">
+            <span className={`invoice-status ${statusClass}`}>{status}</span>
+            <span>تاریخ صدور: {toFaDate(invoice.date)}</span>
+          </div>
+
+          <div className="invoice-table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>شرح</th>
+                  <th>وزن</th>
+                  <th>قیمت هر کیلو</th>
+                  <th>مبلغ</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>
+                    <strong>{invoice.product || "—"}</strong>
+                    {invoice.roastLevel && <small>رُست {invoice.roastLevel}</small>}
+                  </td>
+                  <td>{kilograms(invoice.kg)} کیلوگرم</td>
+                  <td>{thousandToman(pricePerKg)} هزار تومان</td>
+                  <td>{million(productTotal)} میلیون تومان</td>
+                </tr>
+                {Number(invoice.shippingCost) > 0 && (
+                  <tr>
+                    <td>
+                      <strong>هزینه ارسال</strong>
+                      <small>{invoice.shippingPayer || "پرداخت‌کننده مشخص نشده"}</small>
+                    </td>
+                    <td>—</td>
+                    <td>—</td>
+                    <td>
+                      {invoice.shippingPayer === "با مشتری"
+                        ? `${million(invoice.shippingCost)} میلیون تومان`
+                        : "با فروشنده"}
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <section className="invoice-summary" aria-label="جمع‌بندی فاکتور">
+            <div>
+              <span>جمع کالا</span>
+              <b>{million(productTotal)} میلیون تومان</b>
+            </div>
+            {invoice.shippingPayer === "با مشتری" && Number(invoice.shippingCost) > 0 && (
+              <div>
+                <span>ارسال</span>
+                <b>{million(invoice.shippingCost)} میلیون تومان</b>
+              </div>
+            )}
+            <div className="invoice-total">
+              <span>جمع نهایی</span>
+              <strong>{million(total)} میلیون تومان</strong>
+            </div>
+            <div>
+              <span>پرداخت‌شده</span>
+              <b>{million(paid)} میلیون تومان</b>
+            </div>
+            <div className={remaining > 0 ? "invoice-remaining" : ""}>
+              <span>مانده</span>
+              <b>{million(remaining)} میلیون تومان</b>
+            </div>
+          </section>
+
+          {(settings.card || settings.iban) && (
+            <section className="invoice-bank" aria-label="اطلاعات پرداخت">
+              <div>
+                <span>اطلاعات پرداخت</span>
+                <strong>{settings.bank || "حساب بانکی"}</strong>
+              </div>
+              {settings.card && (
+                <p>
+                  <span>کارت</span>
+                  <b dir="ltr">{settings.card}</b>
+                </p>
+              )}
+              {settings.iban && (
+                <p>
+                  <span>شبا</span>
+                  <b dir="ltr">{settings.iban}</b>
+                </p>
+              )}
+              {settings.accountHolder && <small>به نام {settings.accountHolder}</small>}
+            </section>
+          )}
+
+          <footer className="invoice-footer">
+            <p>{settings.thanks || "از خرید شما سپاسگزاریم"}</p>
+            <small>این فاکتور به‌صورت الکترونیکی صادر شده است.</small>
+          </footer>
+        </article>
+      </div>
+    </div>
+  );
+}

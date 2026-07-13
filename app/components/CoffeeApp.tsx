@@ -2,6 +2,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Analytics, { estimateCogsPerKg } from "./Analytics";
 import JalaliDateInput, { toFaDate } from "./JalaliDateInput";
+import MoneyInput from "./MoneyInput";
+import InvoiceModal from "./InvoiceModal";
 import { toGregorian, toJalaali } from "jalaali-js";
 import { BAHAR_WORKSPACE_ID, supabase } from "../lib/supabase";
 import {
@@ -14,6 +16,13 @@ import {
   snapshotLegacySales,
   upsertDailyProductPrice,
 } from "../lib/finance.mjs";
+import {
+  buildCustomerLedger,
+  calculatePartnerBalances,
+  EXPENSE_CATEGORIES,
+  normalizeExpenseCategory,
+  summarizeExpenses,
+} from "../lib/accounting.mjs";
 type R = Record<string, any>;
 const beans = [
   "روبوستا ویتنام",
@@ -75,17 +84,33 @@ const sortSupplierRows = (
     return sort.direction === "asc" ? comparison : -comparison;
   });
 const localIsoDate = (date = new Date()) =>
-  `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+  new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Tehran",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+const isoAddDays = (iso: string, days: number) => {
+  const date = new Date(`${iso}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+};
+const freshForm = (): R => ({
+  date: localIsoDate(),
+  receivedDate: localIsoDate(),
+  priceDate: localIsoDate(),
+});
 const reportWindow = (range: string) => {
   if (range === "همه") return {};
-  const now = new Date(),
-    to = localIsoDate(now);
+  const to = localIsoDate(),
+    now = new Date(`${to}T00:00:00Z`);
   if (range === "هفته جاری") {
-    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    start.setDate(start.getDate() - ((start.getDay() + 1) % 7));
+    const start = new Date(now);
+    start.setUTCDate(start.getUTCDate() - ((start.getUTCDay() + 1) % 7));
     return { from: localIsoDate(start), to };
   }
-  const j = toJalaali(now.getFullYear(), now.getMonth() + 1, now.getDate()),
+  const [year, month, day] = to.split("-").map(Number),
+    j = toJalaali(year, month, day),
     startJ = range === "ماه جاری" ? [j.jy, j.jm, 1] : [j.jy, 1, 1],
     g = toGregorian(startJ[0], startJ[1], startJ[2]);
   return { from: `${g.gy}-${pad2(g.gm)}-${pad2(g.gd)}`, to };
@@ -129,17 +154,9 @@ const renameProduct = (name: string) =>
     }) as R
   )[name] || name;
 const migrate = (x: R) => {
-  const oldCatalog =
-      Array.isArray(x.products) &&
-      x.products.length === 1 &&
-      x.products[0]?.name === "میکس بحار" &&
-      Array.isArray(x.products[0]?.formula) &&
-      x.products[0].formula.length === 3 &&
-      x.products[0].formula.map((q: R) => Number(q.pct)).join(",") ===
-        "50,30,20",
-    products = (
-      oldCatalog ? defaults.products : x.products || defaults.products
-    ).map((p: R) => ({ ...p, name: renameProduct(p.name) })),
+  const products = (Array.isArray(x.products) ? x.products : defaults.products).map(
+      (p: R) => ({ ...p, name: renameProduct(p.name) }),
+    ),
     priceHistory = (Array.isArray(x.priceHistory) ? x.priceHistory : [])
       .filter(
         (row: R) =>
@@ -168,45 +185,10 @@ const migrate = (x: R) => {
       ...s,
       product: renameProduct(s.product),
     })),
-    isOldSample =
-      sales.length === 1 &&
-      Number(sales[0].kg) === 410 &&
-      renameProduct(sales[0].product) === "اوکونومی",
-    sourceMixes =
-      Array.isArray(x.mixes) && x.mixes.length
-        ? x.mixes
-        : isOldSample
-          ? [{ id: 1, date: "2026-07-10", product: "اوکونومی", kg: 500 }]
-          : [],
-    purchaseTotals = (x.purchases || []).reduce(
-      (o: R, p: R) => {
-        o.kg += +p.kg || 0;
-        o.cost += +p.total || 0;
-        o.beans[p.bean] = (o.beans[p.bean] || 0) + (+p.kg || 0);
-        return o;
-      },
-      { kg: 0, cost: 0, beans: {} },
-    ),
-    legacyPurchases =
-      Array.isArray(x.purchases) &&
-      x.purchases.length > 0 &&
-      x.purchases.every((p: R) => !p.date) &&
-      purchaseTotals.kg === 1000 &&
-      purchaseTotals.cost === 420 &&
-      purchaseTotals.beans[beans[0]] === 450 &&
-      purchaseTotals.beans[beans[1]] === 300 &&
-      purchaseTotals.beans[beans[2]] === 250,
-    legacyRoasts =
-      Array.isArray(x.roasts) &&
-      x.roasts.length === 3 &&
-      x.roasts.every((r: R) => !r.date) &&
-      [400, 114, 86].every(
-        (n, i) =>
-          Number(x.roasts.find((r: R) => r.bean === beans[i])?.input) === n,
-      ),
-    effectivePurchases = legacyPurchases
-      ? defaults.purchases
-      : x.purchases || defaults.purchases,
+    sourceMixes = Array.isArray(x.mixes) ? x.mixes : [],
+    effectivePurchases = Array.isArray(x.purchases)
+      ? x.purchases
+      : defaults.purchases,
     snapshottedSales = snapshotLegacySales({
       products: effectiveProducts,
       purchases: effectivePurchases,
@@ -216,7 +198,7 @@ const migrate = (x: R) => {
     ...defaults,
     ...x,
     purchases: effectivePurchases,
-    roasts: legacyRoasts ? defaults.roasts : x.roasts || defaults.roasts,
+    roasts: Array.isArray(x.roasts) ? x.roasts : defaults.roasts,
     products: effectiveProducts,
     mixes: sourceMixes.map((m: R) => ({
       ...m,
@@ -269,13 +251,14 @@ const isIsoDate = (s: any) => {
 const nav = [
   "داشبورد",
   "تحلیل فروش",
-  "خرید دانه",
+  "خرید دان سبز",
   "تولید و رُست",
   "میکس و تولید",
   "انبار",
   "محصولات و فرمول‌ها",
   "قیمت‌ها و تأمین‌کنندگان",
   "مشتریان",
+  "مطالبات و بدهکاران",
   "فروش و فاکتورها",
   "دریافت‌ها",
   "چک‌ها",
@@ -314,7 +297,8 @@ export default function CoffeeApp() {
   const [data, setData] = useState<R>(defaults),
     [ready, setReady] = useState(false),
     [page, setPage] = useState(nav[0]),
-    [form, setForm] = useState<R>({}),
+    [form, setForm] = useState<R>(() => freshForm()),
+    [editing, setEditing] = useState<{ collection: string; id: string } | null>(null),
     [msg, setMsg] = useState(""),
     [pcts, setPcts] = useState([70, 20, 10, 0]),
     [reportRange, setReportRange] = useState("همه"),
@@ -651,7 +635,7 @@ export default function CoffeeApp() {
       );
     for (const m of data.mixes) {
       const p = data.products.find((x: R) => x.name === m.product);
-      p?.formula.forEach(
+      (m.formulaSnapshot || p?.formula || []).forEach(
         (q: R) =>
           (roasted[q.bean] = (roasted[q.bean] || 0) - (m.kg * q.pct) / 100),
       );
@@ -696,21 +680,97 @@ export default function CoffeeApp() {
       finished: Object.values(final).reduce((a: number, b: any) => a + b, 0),
     };
   }, [data]);
-  const add = (key: string, r: R) => {
-      setData({
-        ...data,
-        [key]: [
-          ...data[key],
-          {
-            id:
-              globalThis.crypto?.randomUUID?.() ||
-              `${Date.now()}-${Math.random()}`,
-            ...r,
-          },
-        ],
+  const currentAccountingDate = localIsoDate(),
+    customerLedger = buildCustomerLedger(data, { asOf: currentAccountingDate }),
+    expenseSummary = summarizeExpenses(data, { asOf: currentAccountingDate }),
+    monthlyPartnerBalances = calculatePartnerBalances(data, {
+      from: expenseSummary.bounds.month.from,
+      to: expenseSummary.bounds.month.to,
+    }),
+    selectedInvoiceLedger = selectedInvoice
+      ? customerLedger.invoices.find(
+          (invoice: R) => String(invoice.saleId) === String(selectedInvoice.id),
+        )
+      : null;
+  const resetForm = () => {
+      setForm(freshForm());
+      setEditing(null);
+      setMsg("");
+    },
+    startEdit = (collection: string, row: R, values: R = row) => {
+      setEditing({ collection, id: String(row.id) });
+      setForm({ ...freshForm(), ...values });
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      setMsg("در حال ویرایش؛ پس از اصلاح روی «ثبت تغییرات» بزنید");
+    },
+    removeRecord = (collection: string, row: R, warning = "این رکورد حذف شود؟") => {
+      if (collection === "purchases") {
+        const remainingKg = data.purchases
+            .filter((item: R) => item.bean === row.bean && String(item.id) !== String(row.id))
+            .reduce((sum: number, item: R) => sum + (+item.kg || 0), 0),
+          consumedKg = data.roasts
+            .filter((item: R) => item.bean === row.bean)
+            .reduce((sum: number, item: R) => sum + (+item.input || 0), 0);
+        if (remainingKg + 1e-9 < consumedKg)
+          return setMsg("این خرید قابل حذف نیست؛ بخشی از آن قبلاً وارد رُست شده است. ابتدا رکورد رُست را اصلاح کنید.");
+      }
+      if (collection === "roasts" && (C.roasted[row.bean] || 0) - (+row.input || 0) * 0.88 < -1e-9)
+        return setMsg("این رُست قابل حذف نیست؛ بخشی از خروجی آن در تولید محصول مصرف شده است.");
+      if (collection === "mixes" && (C.final[row.product] || 0) - (+row.kg || 0) < -1e-9)
+        return setMsg("این تولید قابل حذف نیست؛ بخشی از محصول آن فروخته شده است.");
+      if (!confirm(warning)) return;
+      setData((current: R) => ({
+        ...current,
+        [collection]: (current[collection] || []).filter(
+          (item: R) => String(item.id) !== String(row.id),
+        ),
+      }));
+      if (editing?.collection === collection && editing.id === String(row.id))
+        resetForm();
+      setMsg("رکورد حذف شد");
+    },
+    rowActions = (collection: string, row: R, values: R = row, warning?: string) => (
+      <div className="row-actions">
+        <button type="button" className="link" onClick={() => startEdit(collection, row, values)}>
+          ویرایش
+        </button>
+        <button type="button" className="link danger" onClick={() => removeRecord(collection, row, warning)}>
+          حذف
+        </button>
+      </div>
+    ),
+    add = (key: string, r: R) => {
+      const activeEdit = editing?.collection === key ? editing : null;
+      setData((current: R) => {
+        const previous = activeEdit
+            ? (current[key] || []).find((item: R) => String(item.id) === activeEdit.id)
+            : null,
+          next: R = {
+            ...current,
+            [key]: activeEdit
+              ? (current[key] || []).map((item: R) =>
+                  String(item.id) === activeEdit.id ? { ...item, ...r, id: item.id } : item,
+                )
+              : [
+                  ...(current[key] || []),
+                  {
+                    id:
+                      globalThis.crypto?.randomUUID?.() ||
+                      `${Date.now()}-${Math.random()}`,
+                    ...r,
+                  },
+                ],
+          };
+        if (key === "customers" && previous?.name && previous.name !== r.name) {
+          for (const related of ["sales", "receipts", "checks"])
+            next[related] = (current[related] || []).map((item: R) =>
+              item.customer === previous.name ? { ...item, customer: r.name } : item,
+            );
+        }
+        return next;
       });
-      setForm({});
-      setMsg("ذخیره شد");
+      resetForm();
+      setMsg(activeEdit ? "تغییرات ذخیره شد" : "ذخیره شد");
     },
     inp = (n: string, l: string, type = "text") =>
       type === "date" ? (
@@ -718,6 +778,14 @@ export default function CoffeeApp() {
           label={l}
           value={form[n] ?? ""}
           onChange={(v) => setForm({ ...form, [n]: v })}
+        />
+      ) : type === "money-thousand" || type === "money-million" ? (
+        <MoneyInput
+          label={l}
+          value={form[n] ?? null}
+          onValueChange={(value) => setForm({ ...form, [n]: value })}
+          unit={type === "money-thousand" ? "هزار تومان" : "میلیون تومان"}
+          example={type === "money-thousand" ? "۱٬۲۵۰" : "۱۲٬۵۰۰"}
         />
       ) : (
         <label>
@@ -778,7 +846,7 @@ export default function CoffeeApp() {
               type="button"
               className={page === n ? "on" : ""}
               onClick={() => {
-                setForm({});
+                resetForm();
                 setPage(n);
                 setMobileMenuOpen(false);
               }}
@@ -819,7 +887,7 @@ export default function CoffeeApp() {
           <button
             className="quick"
             onClick={() => {
-              setForm({});
+              resetForm();
               setPage("فروش و فاکتورها");
             }}
           >
@@ -833,81 +901,14 @@ export default function CoffeeApp() {
         )}
         {Page()}
         {selectedInvoice && (
-          <div className="invoice-modal">
-            <div className="invoice-sheet">
-              <div className="no-print">
-                <button onClick={() => setSelectedInvoice(null)}>بستن</button>
-                <button onClick={() => window.print()}>چاپ</button>
-              </div>
-              <img src="./bahar-coffee-logo.png" alt="قهوه بحار" />
-              <h2>{data.settings.businessFa}</h2>
-              <b>{data.settings.businessEn}</b>
-              <p>
-                {data.settings.address} {data.settings.phone1}{" "}
-                {data.settings.phone2}
-              </p>
-              <hr />
-              <h3>فاکتور داخلی</h3>
-              <p>
-                تاریخ: {toFaDate(selectedInvoice.date)} · مشتری:{" "}
-                {selectedInvoice.customer}
-              </p>
-              {selectedInvoice.address && <p>نشانی تحویل: {selectedInvoice.address}</p>}
-              {selectedInvoice.roastLevel && (
-                <p>درجه رُست: {selectedInvoice.roastLevel}</p>
-              )}
-              <table>
-                <thead>
-                  <tr>
-                    <th>محصول</th>
-                    <th>قیمت/kg (هزار تومان)</th>
-                    <th>وزن</th>
-                    <th>مبلغ کل</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <td>{selectedInvoice.product}</td>
-                    <td>
-                      {fThousandToman(
-                        selectedInvoice.pricePerKg ||
-                          data.products.find(
-                            (p: R) => p.name === selectedInvoice.product,
-                          )?.price ||
-                          0,
-                      )}{" "}
-                      هزار تومان
-                    </td>
-                    <td>{selectedInvoice.kg} کیلو</td>
-                    <td>
-                      {fm(selectedInvoice.productTotal ?? selectedInvoice.total)}{" "}
-                      میلیون تومان
-                    </td>
-                  </tr>
-                  {selectedInvoice.shippingPayer === "با مشتری" &&
-                    selectedInvoice.shippingCost > 0 && (
-                      <tr>
-                        <td>هزینه ارسال</td>
-                        <td>—</td>
-                        <td>—</td>
-                        <td>{fm(selectedInvoice.shippingCost)} میلیون تومان</td>
-                      </tr>
-                    )}
-                </tbody>
-              </table>
-              <p>
-                هزینه ارسال: {selectedInvoice.shippingPayer || "مشخص نشده"} · جمع
-                نهایی: {fm(selectedInvoice.total)} میلیون تومان
-              </p>
-              {data.settings.card && (
-                <p>
-                  {data.settings.bank} · کارت: {data.settings.card} · شبا:{" "}
-                  {data.settings.iban} · {data.settings.accountHolder}
-                </p>
-              )}
-              <p>{data.settings.thanks}</p>
-            </div>
-          </div>
+          <InvoiceModal
+            invoice={selectedInvoice}
+            settings={data.settings}
+            products={data.products}
+            paidAmount={selectedInvoiceLedger?.paid || 0}
+            remainingAmount={selectedInvoiceLedger?.open ?? selectedInvoice.total}
+            onClose={() => setSelectedInvoice(null)}
+          />
         )}
       </section>
     </main>
@@ -977,9 +978,20 @@ export default function CoffeeApp() {
            <div className="stats">
              <S t="سبز" v={C.green} />
              <S t="مطالبات" v={C.receivables} unit="میلیون تومان" />
-             <S t="سود عملکردی" v={C.profit} unit="میلیون تومان" />
+             <S t="سود عملیاتی ماه" v={monthlyPartnerBalances.businessProfit} unit="میلیون تومان" />
              <S t="فروخته‌شده" v={totalSold} />
            </div>
+          <div className="dashboard-finance-strip">
+            <KpiCard label="مانده سهم تعهدی ماه کاوه" value={`${fm(monthlyPartnerBalances.kavehBalance)} م.ت`} tone={monthlyPartnerBalances.kavehBalance < 0 ? "danger" : "success"} />
+            <KpiCard label="مانده سهم تعهدی ماه توحید" value={`${fm(monthlyPartnerBalances.tohidBalance)} م.ت`} tone={monthlyPartnerBalances.tohidBalance < 0 ? "danger" : "success"} />
+            <KpiCard label="خرج نقدی ماه (با خرید دان)" value={`${fm(expenseSummary.month.totalCashOutflow)} م.ت`} />
+            <KpiCard label="مطالبات بدون پوشش چک" value={`${fm(customerLedger.totals.uncoveredReceivables)} م.ت`} tone="warning" />
+          </div>
+          <div className="dashboard-actions" aria-label="دسترسی سریع">
+            <button type="button" onClick={() => { resetForm(); setPage("مطالبات و بدهکاران"); }}>پیگیری بدهکاران</button>
+            <button type="button" onClick={() => { resetForm(); setPage("هزینه‌ها"); }}>ثبت هزینه / برداشت</button>
+            <button type="button" onClick={() => { resetForm(); setPage("خرید دان سبز"); }}>ثبت خرید دان سبز</button>
+          </div>
           {stockAlertRows.length > 0 && (
             <div className="inventory-restock-alert">
               <div>
@@ -991,12 +1003,12 @@ export default function CoffeeApp() {
                     </span>
                   ))}
                 </p>
-                <small>اگر دانه کافی ندارید، ابتدا خرید دانه را ثبت کنید.</small>
+                <small>اگر دان کافی ندارید، ابتدا خرید دان سبز را ثبت کنید.</small>
               </div>
               <button
                 type="button"
                 onClick={() => {
-                  setForm({});
+                  resetForm();
                   setPage("میکس و تولید");
                 }}
               >
@@ -1011,7 +1023,7 @@ export default function CoffeeApp() {
                 <button
                   type="button"
                   onClick={() => {
-                    setForm({});
+                    resetForm();
                     setPage("قیمت‌ها و تأمین‌کنندگان");
                   }}
                 >
@@ -1073,17 +1085,19 @@ export default function CoffeeApp() {
       );
     }
     if (page === "تحلیل فروش") return <Analytics data={data} />;
-    if (page === "خرید دانه")
+    if (page === "خرید دان سبز")
       return (
         <Crud
           title="ثبت خرید"
           note={thousandTomanHint}
+          editing={editing?.collection === "purchases"}
+          cancel={resetForm}
           fields={
             <>
               {inp("date", "تاریخ", "date")}
               {sel("bean", "دانه", beans)}
               {inp("kg", "وزن", "number")}
-              {inp("unitPriceThousand", "قیمت هر کیلو (هزار تومان)", "number")}
+              {inp("unitPriceThousand", "قیمت هر کیلو", "money-thousand")}
               <label>
                 مبلغ کل (میلیون تومان)
                 <input
@@ -1098,21 +1112,38 @@ export default function CoffeeApp() {
             </>
           }
           save={() => {
+            const bean = form.bean || beans[0],
+              kg = +form.kg,
+              oldPurchase = editing?.collection === "purchases"
+                ? data.purchases.find((row: R) => String(row.id) === editing.id)
+                : null;
             if (
               !isIsoDate(form.date) ||
-              !(+form.kg > 0) ||
+              !(kg > 0) ||
               !(+form.unitPriceThousand > 0)
             )
               return setMsg("تاریخ شمسی معتبر، وزن و مبلغ مثبت الزامی است");
             if (isLikelyTomanEnteredAsThousand(form.unitPriceThousand))
               return setMsg(thousandTomanHint);
+            for (const affectedBean of new Set([oldPurchase?.bean, bean].filter(Boolean))) {
+              const availableAfterEdit = data.purchases
+                  .filter((row: R) => String(row.id) !== String(oldPurchase?.id))
+                  .filter((row: R) => row.bean === affectedBean)
+                  .reduce((sum: number, row: R) => sum + (+row.kg || 0), 0) +
+                (bean === affectedBean ? kg : 0),
+                alreadyRoasted = data.roasts
+                  .filter((row: R) => row.bean === affectedBean)
+                  .reduce((sum: number, row: R) => sum + (+row.input || 0), 0);
+              if (availableAfterEdit + 1e-9 < alreadyRoasted)
+                return setMsg(`خرید قابل اصلاح نیست؛ از ${affectedBean} قبلاً ${f(alreadyRoasted)} کیلو وارد رُست شده است.`);
+            }
             add("purchases", {
               date: form.date,
-              bean: form.bean || beans[0],
-              kg: +form.kg,
+              bean,
+              kg,
               unitPriceToman: Math.round(+form.unitPriceThousand * 1000),
-              totalToman: Math.round(+form.kg * +form.unitPriceThousand * 1000),
-              total: (+form.kg * +form.unitPriceThousand) / 1000,
+              totalToman: Math.round(kg * +form.unitPriceThousand * 1000),
+              total: (kg * +form.unitPriceThousand) / 1000,
             });
           }}
           heads={[
@@ -1131,22 +1162,17 @@ export default function CoffeeApp() {
               x.unitPriceToman || Math.round((x.total * 1e6) / x.kg),
             ),
             x.totalToman ? x.totalToman / 1e6 : x.total,
-            <button
-              type="button"
-              className="link"
-              key={`${x.id}-delete`}
-              onClick={() => {
-                if (!confirm("این خرید حذف شود؟ موجودی و محاسبات هزینه تغییر می‌کند."))
-                  return;
-                setData({
-                  ...data,
-                  purchases: data.purchases.filter((purchase: R) => purchase !== x),
-                });
-                setMsg("خرید حذف شد");
-              }}
-            >
-              حذف
-            </button>,
+            rowActions(
+              "purchases",
+              x,
+              {
+                ...x,
+                unitPriceThousand: Math.round(
+                  Number(x.unitPriceToman || (x.total * 1e6) / x.kg) / 1000,
+                ),
+              },
+              "این خرید حذف شود؟ موجودی، بهای تمام‌شده و گزارش‌ها تغییر می‌کند.",
+            ),
           ])}
         />
       );
@@ -1154,6 +1180,8 @@ export default function CoffeeApp() {
       return (
         <Crud
           title="رُست با افت ثابت ۱۲٪"
+          editing={editing?.collection === "roasts"}
+          cancel={resetForm}
           fields={
             <>
               {inp("date", "تاریخ", "date")}
@@ -1169,28 +1197,47 @@ export default function CoffeeApp() {
             </>
           }
           save={() => {
-            const bean = form.bean || beans[0],
+            const oldRoast = editing?.collection === "roasts"
+                ? data.roasts.find((row: R) => String(row.id) === editing.id)
+                : null,
+              bean = form.bean || beans[0],
+              input = +form.input,
               green =
                 (C.purchased[bean] || 0) -
                 data.roasts
-                  .filter((x: R) => x.bean === bean)
+                  .filter(
+                    (x: R) =>
+                      x.bean === bean &&
+                      !(
+                        editing?.collection === "roasts" &&
+                        String(x.id) === editing.id
+                      ),
+                  )
                   .reduce((s: number, x: R) => s + x.input, 0);
+            for (const affectedBean of new Set([oldRoast?.bean, bean].filter(Boolean))) {
+              const roastedAfterEdit = (C.roasted[affectedBean] || 0) -
+                (oldRoast?.bean === affectedBean ? (+oldRoast.input || 0) * 0.88 : 0) +
+                (bean === affectedBean ? input * 0.88 : 0);
+              if (roastedAfterEdit < -1e-9)
+                return setMsg(`رُست قابل اصلاح نیست؛ خروجی ${affectedBean} قبلاً در تولید محصول مصرف شده است.`);
+            }
             if (
               !isIsoDate(form.date) ||
-              !(+form.input > 0) ||
-              +form.input > green
+              !(input > 0) ||
+              input > green
             )
               return setMsg(
                 "تاریخ شمسی معتبر، مقدار مثبت و موجودی سبز کافی لازم است",
               );
-            add("roasts", { date: form.date, bean, input: +form.input });
+            add("roasts", { date: form.date, bean, input });
           }}
-          heads={["تاریخ", "دانه", "ورودی", "خروجی"]}
+          heads={["تاریخ", "دانه", "ورودی", "خروجی", "عملیات"]}
           rows={data.roasts.map((x: R) => [
             toFaDate(x.date),
             x.bean,
             x.input,
             f(x.input * 0.88),
+            rowActions("roasts", x, x, "این رُست حذف شود؟ موجودی تولیدشده تغییر می‌کند."),
           ])}
         />
       );
@@ -1202,6 +1249,8 @@ export default function CoffeeApp() {
       return (
         <Crud
           title="مشتری و چند آدرس"
+          editing={editing?.collection === "customers"}
+          cancel={resetForm}
           fields={
             <>
               {inp("name", "نام")}
@@ -1216,8 +1265,12 @@ export default function CoffeeApp() {
             if (
               data.customers.some(
                 (x: R) =>
-                  String(x.name).trim() === name ||
-                  String(x.phone).trim() === phone,
+                  !(
+                    editing?.collection === "customers" &&
+                    String(x.id) === editing.id
+                  ) &&
+                  (String(x.name).trim() === name ||
+                    String(x.phone).trim() === phone),
               )
             )
               return setMsg("نام یا شماره تلفن مشتری تکراری است");
@@ -1229,14 +1282,134 @@ export default function CoffeeApp() {
                 .filter(Boolean),
             });
           }}
-          heads={["نام", "تلفن", "آدرس"]}
+          heads={["نام", "تلفن", "آدرس", "عملیات"]}
           rows={data.customers.map((x: R) => [
             x.name,
             x.phone,
             x.addresses.join(" | "),
+            <div className="row-actions" key={`${x.id}-actions`}>
+              <button
+                type="button"
+                className="link"
+                onClick={() =>
+                  startEdit("customers", x, {
+                    ...x,
+                    addresses: (x.addresses || []).join("؛"),
+                  })
+                }
+              >
+                ویرایش
+              </button>
+              <button
+                type="button"
+                className="link danger"
+                onClick={() => {
+                  const hasHistory = [...data.sales, ...data.receipts, ...data.checks].some(
+                    (row: R) => row.customer === x.name,
+                  );
+                  if (hasHistory)
+                    return setMsg("این مشتری سابقه مالی دارد و برای حفظ حساب‌ها قابل حذف نیست؛ اطلاعاتش را ویرایش کنید.");
+                  removeRecord("customers", x, "این مشتری حذف شود؟");
+                }}
+              >
+                حذف
+              </button>
+            </div>,
           ])}
         />
       );
+    if (page === "مطالبات و بدهکاران") {
+      const activeCustomers = customerLedger.customers.filter(
+          (customer: R) =>
+            customer.debt > 0 || customer.credit > 0 || customer.pendingChecks > 0,
+        ),
+        debtorCount = activeCustomers.filter((customer: R) => customer.debt > 0).length;
+      return (
+        <>
+          <div className="analytics-head debtors-head">
+            <div>
+              <h2>دفتر مطالبات مشتریان</h2>
+              <p>پرداخت‌ها به ترتیب تاریخ فقط به فاکتورهای همان مشتری تخصیص می‌یابند؛ چک نزد ما هنوز پرداخت محسوب نمی‌شود.</p>
+            </div>
+            <button type="button" onClick={() => { resetForm(); setPage("دریافت‌ها"); }}>
+              ثبت دریافت جدید
+            </button>
+          </div>
+          <div className="debt-kpis">
+            <KpiCard label="کل مطالبات" value={`${fm(customerLedger.totals.receivables)} میلیون تومان`} tone="danger" />
+            <KpiCard label="مطالبات سررسیدگذشته" value={`${fm(customerLedger.totals.overdueReceivables)} میلیون تومان`} tone="warning" />
+            <KpiCard label="چک‌های نزد ما" value={`${fm(customerLedger.totals.pendingChecks)} میلیون تومان`} />
+            <KpiCard label="اعتبار مشتریان" value={`${fm(customerLedger.totals.credit)} میلیون تومان`} tone="success" />
+            <KpiCard label="تعداد بدهکاران" value={f(debtorCount)} />
+          </div>
+          {customerLedger.totals.overdueReceivables > 0 && (
+            <div className="debt-reminder" role="status">
+              <b>یادآوری پیگیری</b>
+              <span>
+                {activeCustomers.filter((customer: R) => customer.overdueDebt > 0).map((customer: R) => customer.customer).join("، ")}
+              </span>
+            </div>
+          )}
+          <div className="card table debtors-table">
+            <div className="table-heading">
+              <div><h2>مانده به تفکیک مشتری</h2><p>مبالغ به میلیون تومان</p></div>
+            </div>
+            <div className="scroll">
+              <table>
+                <thead><tr><th>مشتری</th><th>مانده بدهی</th><th>چک نزد ما</th><th>بدون پوشش</th><th>اعتبار</th><th>قدیمی‌ترین فاکتور باز</th><th>وضعیت</th><th>عملیات</th></tr></thead>
+                <tbody>
+                  {activeCustomers.length ? activeCustomers.map((customer: R) => {
+                    const status = customer.overdueDebt > 0
+                      ? "سررسید گذشته"
+                      : customer.debt > 0 && customer.pendingCoverage >= customer.debt
+                        ? "دارای چک در انتظار"
+                        : customer.debt > 0
+                          ? "بدهکار"
+                          : "بستانکار";
+                    return (
+                      <tr key={customer.key}>
+                        <td><b>{customer.customer}</b></td>
+                        <td className={customer.debt > 0 ? "money-negative" : ""}>{fm(customer.debt)}</td>
+                        <td>{fm(customer.pendingChecks)}</td>
+                        <td>{fm(customer.uncoveredDebt)}</td>
+                        <td className={customer.credit > 0 ? "money-positive" : ""}>{fm(customer.credit)}</td>
+                        <td>{customer.oldestOpenDate ? toFaDate(customer.oldestOpenDate) : "—"}</td>
+                        <td><span className={`debt-status ${customer.overdueDebt > 0 ? "overdue" : customer.debt > 0 ? "open" : "credit"}`}>{status}</span></td>
+                        <td>
+                          <button
+                            type="button"
+                            className="link"
+                            onClick={() => {
+                              setForm({ ...freshForm(), customer: customer.customer });
+                              setPage("دریافت‌ها");
+                            }}
+                          >
+                            ثبت دریافت
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  }) : <tr><td colSpan={8} className="empty-row">هیچ مانده بدهی، چک یا اعتباری ثبت نشده است.</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div className="card aging-card">
+            <h2>عمر مطالبات</h2>
+            <div className="aging-grid">
+              {[
+                ["جاری", customerLedger.totals.aging.current],
+                ["۱ تا ۳۰ روز", customerLedger.totals.aging.overdue1To30],
+                ["۳۱ تا ۶۰ روز", customerLedger.totals.aging.overdue31To60],
+                ["۶۱ تا ۹۰ روز", customerLedger.totals.aging.overdue61To90],
+                ["بیش از ۹۰ روز", customerLedger.totals.aging.overdueOver90],
+                ["بدون سررسید", customerLedger.totals.aging.noDueDate],
+              ].map(([label, value]: any) => <KpiCard key={label} label={label} value={`${fm(value)} م.ت`} />)}
+            </div>
+          </div>
+        </>
+      );
+    }
     if (page === "فروش و فاکتورها") return Sales();
     if (page === "دریافت‌ها") {
       const nowIso = new Intl.DateTimeFormat("en-CA", {
@@ -1300,6 +1473,8 @@ export default function CoffeeApp() {
           </div>
           <Crud
             title="دریافت نقدی/بانکی — چک را در بخش چک‌ها ثبت کنید"
+            editing={editing?.collection === "receipts"}
+            cancel={resetForm}
             fields={
               <>
                 {inp("date", "تاریخ", "date")}
@@ -1308,26 +1483,28 @@ export default function CoffeeApp() {
                   "مشتری",
                   data.customers.map((x: R) => x.name),
                 )}
-                {inp("amount", "مبلغ میلیون", "number")}
+                {inp("amount", "مبلغ", "money-million")}
                 {sel("method", "روش", ["کارت به کارت", "نقدی"])}
               </>
             }
             save={() => {
-              if (!isIsoDate(form.date) || !(+form.amount > 0))
-                return setMsg("تاریخ شمسی معتبر و مبلغ مثبت الزامی است");
+              const customer = form.customer || data.customers[0]?.name;
+              if (!isIsoDate(form.date) || !(+form.amount > 0) || !customer)
+                return setMsg("تاریخ معتبر، مبلغ مثبت و انتخاب مشتری الزامی است");
               add("receipts", {
                 date: form.date,
-                customer: form.customer || data.customers[0]?.name,
+                customer,
                 amount: +form.amount,
                 method: form.method || "کارت به کارت",
               });
             }}
-            heads={["تاریخ", "مشتری", "روش", "مبلغ"]}
+            heads={["تاریخ", "مشتری", "روش", "مبلغ", "عملیات"]}
             rows={data.receipts.map((x: R) => [
               toFaDate(x.date),
               x.customer,
               x.method,
-              x.amount,
+              `${fm(x.amount)} میلیون تومان`,
+              rowActions("receipts", x),
             ])}
           />
         </>
@@ -1337,6 +1514,8 @@ export default function CoffeeApp() {
       return (
         <Crud
           title="چک دریافتی — وضعیت چک دریافت نقدی ایجاد نمی‌کند"
+          editing={editing?.collection === "checks"}
+          cancel={resetForm}
           fields={
             <>
               {inp("receivedDate", "تاریخ دریافت", "date")}
@@ -1346,32 +1525,42 @@ export default function CoffeeApp() {
                 "مشتری",
                 data.customers.map((x: R) => x.name),
               )}
-              {inp("amount", "مبلغ (میلیون تومان)", "number")}
+              {inp("amount", "مبلغ", "money-million")}
               {sel("status", "وضعیت", ["نزد ما", "وصول‌شده", "برگشتی"])}
             </>
           }
           save={() => {
+            const customer = form.customer || data.customers[0]?.name,
+              status = form.status || "نزد ما",
+              existingCheck = editing?.collection === "checks"
+                ? data.checks.find((row: R) => String(row.id) === editing.id)
+                : null;
             if (
               !isIsoDate(form.receivedDate) ||
               !isIsoDate(form.due) ||
-              !(+form.amount > 0)
+              !(+form.amount > 0) ||
+              !customer
             )
               return setMsg(
-                "تاریخ شمسی معتبر دریافت و سررسید، و مبلغ مثبت الزامی است",
+                "تاریخ معتبر دریافت و سررسید، مبلغ مثبت و انتخاب مشتری الزامی است",
               );
             add("checks", {
               receivedDate: form.receivedDate,
               due: form.due,
-              customer: form.customer || data.customers[0]?.name,
+              customer,
               amount: +form.amount,
-              status: form.status || "نزد ما",
+              status,
+              clearedDate:
+                status === "وصول‌شده"
+                  ? existingCheck?.clearedDate || localIsoDate()
+                  : "",
             });
           }}
-          heads={["دریافت", "مشتری", "مبلغ", "سررسید", "وضعیت"]}
+          heads={["دریافت", "مشتری", "مبلغ", "سررسید", "وضعیت", "عملیات"]}
           rows={data.checks.map((x: R) => [
             toFaDate(x.receivedDate),
             x.customer,
-            x.amount,
+            `${fm(x.amount)} میلیون تومان`,
             toFaDate(x.due),
             <select
               key={`${x.id}-status`}
@@ -1399,42 +1588,139 @@ export default function CoffeeApp() {
               <option>وصول‌شده</option>
               <option>برگشتی</option>
             </select>,
+            rowActions("checks", x, x, "این چک حذف شود؟ مانده مشتری و گزارش وصول تغییر می‌کند."),
           ])}
         />
       );
-    if (page === "هزینه‌ها")
+    if (page === "هزینه‌ها") {
+      const categories: R = {
+          [EXPENSE_CATEGORIES.WITHDRAWAL_KAVEH]: "برداشت کاوه",
+          [EXPENSE_CATEGORIES.WITHDRAWAL_TOHID]: "برداشت توحید",
+          [EXPENSE_CATEGORIES.WORKSHOP]: "هزینه‌های کارگاه",
+          [EXPENSE_CATEGORIES.REPAIRS]: "تعمیرات",
+          [EXPENSE_CATEGORIES.HOME_PURCHASE]: "خریدهای منزل",
+          [EXPENSE_CATEGORIES.GREEN_BEAN_PURCHASE]: "خرید دان سبز قهوه",
+          [EXPENSE_CATEGORIES.SHIPPING]: "هزینه ارسال سفارش",
+          [EXPENSE_CATEGORIES.OTHER_BUSINESS]: "سایر هزینه‌های کسب‌وکار",
+        },
+        categoryOf = (expense: R) =>
+          expense.category ? normalizeExpenseCategory(expense.category) : EXPENSE_CATEGORIES.OTHER_BUSINESS,
+        dayTotal = expenseSummary.day.totalCashOutflow,
+        weekTotal = expenseSummary.week.totalCashOutflow,
+        monthTotal = expenseSummary.month.totalCashOutflow,
+        categoryTotals = Object.entries(categories).map(([key, label]) => ({
+          key,
+          label,
+          value: expenseSummary.month.byCategory[key] || 0,
+        })),
+        maxCategory = Math.max(...categoryTotals.map((x) => x.value), 1),
+        selectedCategory = form.category || EXPENSE_CATEGORIES.WORKSHOP;
       return (
-        <Crud
-          title="هزینه"
-          fields={
-            <>
-              {inp("date", "تاریخ", "date")}
-              {inp("title", "شرح")}
-              {inp("amount", "مبلغ میلیون", "number")}
-            </>
-          }
-          save={() => {
-            const amount = Number(form.amount);
-            if (
-              !isIsoDate(form.date) ||
-              !Number.isFinite(amount) ||
-              amount <= 0
-            )
-              return setMsg("تاریخ شمسی معتبر و مبلغ مثبت الزامی است");
-            add("expenses", {
-              date: form.date,
-              title: String(form.title || "").trim(),
-              amount,
-            });
-          }}
-          heads={["تاریخ", "شرح", "مبلغ"]}
-          rows={data.expenses.map((x: R) => [
-            toFaDate(x.date),
-            x.title,
-            x.amount,
-          ])}
-        />
+        <>
+          <div className="expense-kpis">
+            <KpiCard label="خرج امروز" value={`${fm(dayTotal)} میلیون تومان`} />
+            <KpiCard label="خرج هفته جاری" value={`${fm(weekTotal)} میلیون تومان`} />
+            <KpiCard label="خرج ماه شمسی" value={`${fm(monthTotal)} میلیون تومان`} />
+          </div>
+          <div className="grid2 expense-overview">
+            <Card title="ترکیب مخارج این ماه">
+              <div className="expense-bars">
+                {categoryTotals.map((row) => (
+                  <div className="expense-bar" key={row.key}>
+                    <span>{row.label}</span>
+                    <b>{fm(row.value)} م.ت</b>
+                    <i style={{ width: `${(row.value / maxCategory) * 100}%` }} />
+                  </div>
+                ))}
+              </div>
+            </Card>
+            <Card title="قاعده اثر بر سود">
+              <ul className="accounting-rules">
+                <li>کارگاه و تعمیرات از سود عملیاتی کم می‌شوند.</li>
+                <li>برداشت کاوه/توحید فقط از سهم همان شخص کم می‌شود.</li>
+                <li>خرید منزل باید صاحب برداشت داشته باشد.</li>
+                <li>خرید دان سبز فقط در بخش «خرید دان سبز» ثبت می‌شود تا دوباره هزینه نشود.</li>
+              </ul>
+              <button type="button" onClick={() => { resetForm(); setPage("خرید دان سبز"); }}>
+                ثبت خرید دان سبز
+              </button>
+            </Card>
+          </div>
+          <Crud
+            title="ثبت مخارج و برداشت‌ها"
+            note="مبالغ این بخش بر حسب میلیون تومان‌اند. دسته‌بندی روی سود و سهم شرکا اثر مستقیم دارد."
+            editing={editing?.collection === "expenses"}
+            cancel={resetForm}
+            fields={
+              <>
+                {inp("date", "تاریخ", "date")}
+                {inp("title", "شرح")}
+                {inp("amount", "مبلغ", "money-million")}
+                <label>
+                  دسته‌بندی
+                  <select
+                    value={selectedCategory}
+                    onChange={(event) => setForm({ ...form, category: event.target.value })}
+                  >
+                    {Object.entries(categories).map(([value, label]) => (
+                      <option
+                        key={value}
+                        value={value}
+                        disabled={value === EXPENSE_CATEGORIES.GREEN_BEAN_PURCHASE}
+                      >{String(label)}{value === EXPENSE_CATEGORIES.GREEN_BEAN_PURCHASE ? " — از بخش خرید دان" : ""}</option>
+                    ))}
+                  </select>
+                </label>
+                {selectedCategory === EXPENSE_CATEGORIES.HOME_PURCHASE &&
+                  <label>
+                    از سهم چه کسی کم شود؟
+                    <select
+                      required
+                      value={form.owner || ""}
+                      onChange={(event) => setForm({ ...form, owner: event.target.value })}
+                    >
+                      <option value="" disabled>انتخاب صاحب برداشت</option>
+                      <option>کاوه</option>
+                      <option>توحید</option>
+                    </select>
+                  </label>}
+              </>
+            }
+            save={() => {
+              const amount = Number(form.amount),
+                title = String(form.title || "").trim(),
+                owner = selectedCategory === EXPENSE_CATEGORIES.HOME_PURCHASE ? form.owner || "" : "";
+              if (!isIsoDate(form.date) || !title || !Number.isFinite(amount) || amount <= 0)
+                return setMsg("تاریخ معتبر، شرح و مبلغ مثبت الزامی است");
+              if (selectedCategory === EXPENSE_CATEGORIES.HOME_PURCHASE && !owner)
+                return setMsg("برای خرید منزل باید مشخص کنید از سهم کاوه یا توحید کم شود");
+              add("expenses", {
+                date: form.date,
+                title,
+                amount,
+                category: selectedCategory,
+                owner,
+              });
+            }}
+            heads={["تاریخ", "شرح", "دسته‌بندی", "اثر حسابداری", "مبلغ", "عملیات"]}
+            rows={data.expenses.map((x: R) => {
+              const category = categoryOf(x),
+                owner = x.owner || (category === EXPENSE_CATEGORIES.WITHDRAWAL_KAVEH ? "کاوه" : category === EXPENSE_CATEGORIES.WITHDRAWAL_TOHID ? "توحید" : "");
+              return [
+                toFaDate(x.date),
+                x.title,
+                categories[category] || "هزینه‌های کارگاه",
+                [EXPENSE_CATEGORIES.WORKSHOP, EXPENSE_CATEGORIES.REPAIRS, EXPENSE_CATEGORIES.SHIPPING, EXPENSE_CATEGORIES.OTHER_BUSINESS].includes(category)
+                  ? "کاهش سود عملیاتی"
+                  : `کاهش سهم ${owner || "نیازمند تعیین صاحب"}`,
+                `${fm(x.amount)} میلیون تومان`,
+                rowActions("expenses", x, { ...x, category, owner }),
+              ];
+            })}
+          />
+        </>
       );
+    }
     if (page === "گزارش‌ها") {
       const period = reportWindow(reportRange),
         report = calculateFinancials(data, period);
@@ -1469,21 +1755,17 @@ export default function CoffeeApp() {
                 ]}
               />
             </Card>
-            <Card title="تقسیم سود بر مبنای وصول — کل دوره">
+            <Card title={`سهم تعهدی و برداشت شرکا — ${reportRange}`}>
               <Rows
                 r={[
-                  ["وصول قطعی", C.clearedCash],
-                  ["مطالبات باز", C.receivables],
-                  ["چک‌های در انتظار", C.pendingChecks],
-                  ["فروش فاکتورهای کاملاً تسویه‌شده", C.settledRevenue],
-                  ["سود قابل تقسیم پس از همه هزینه‌ها", C.cashProfit],
-                  [`سهم شریک ${data.settings.partner}٪`, C.partner],
-                  ["مانده", C.remain],
-                  [`سهم شما ${data.settings.split}٪`, C.ownerShare],
-                  [
-                    `سهم برادر ${100 - data.settings.split}٪`,
-                    C.brotherShare,
-                  ],
+                  ["سود کسب‌وکار", report.partnerBalances.businessProfit],
+                  [`کمیسیون شریک ${data.settings.partner}٪`, -report.partnerBalances.partnerCommission],
+                  [`سهم ایجادشده کاوه ${data.settings.split}٪`, report.partnerBalances.kavehEarned],
+                  ["برداشت/خرید شخصی کاوه", -report.partnerBalances.kavehDeductions],
+                  ["مانده کاوه", report.partnerBalances.kavehBalance],
+                  [`سهم ایجادشده توحید ${100 - data.settings.split}٪`, report.partnerBalances.tohidEarned],
+                  ["برداشت/خرید شخصی توحید", -report.partnerBalances.tohidDeductions],
+                  ["مانده توحید", report.partnerBalances.tohidBalance],
                 ]}
               />
             </Card>
@@ -1494,20 +1776,39 @@ export default function CoffeeApp() {
     return Settings();
   }
   function Mix() {
-    const product = form.product || data.products[0]?.name,
+    const editingMix =
+        editing?.collection === "mixes"
+          ? data.mixes.find((mix: R) => String(mix.id) === editing.id)
+          : null,
+      editingProduct = editingMix
+        ? data.products.find((row: R) => row.name === editingMix.product)
+        : null,
+      editingFormula = editingMix?.formulaSnapshot || editingProduct?.formula || [],
+      product = form.product || data.products[0]?.name,
       kg = +form.kg || 0,
       p = data.products.find((x: R) => x.name === product),
+      finishedIntegrity = !editingMix ||
+        (C.final[editingMix.product] || 0) - (+editingMix.kg || 0) +
+          (editingMix.product === product ? kg : 0) >= -1e-9,
       valid =
         isIsoDate(form.date) &&
         kg > 0 &&
         p &&
+        finishedIntegrity &&
         p.formula.reduce((s: number, x: R) => s + x.pct, 0) === 100 &&
         p.formula.every(
-          (x: R) => (C.roasted[x.bean] || 0) >= (kg * x.pct) / 100,
+          (x: R) =>
+            (C.roasted[x.bean] || 0) +
+              (editingFormula.find((old: R) => old.bean === x.bean)?.pct || 0) *
+                (+editingMix?.kg || 0) /
+                100 >=
+            (kg * x.pct) / 100,
         );
     return (
       <Crud
         title="تولید محصول از اجزای رُست‌شده"
+        editing={editing?.collection === "mixes"}
+        cancel={resetForm}
         note={
           !valid && kg
             ? "تاریخ، وزن مثبت، فرمول ۱۰۰٪ و موجودی کافی لازم است."
@@ -1527,13 +1828,19 @@ export default function CoffeeApp() {
         save={() => {
           if (!valid)
             return setMsg("تولید ثبت نشد: تاریخ، وزن یا موجودی نامعتبر است");
-          add("mixes", { date: form.date, product, kg });
+          add("mixes", {
+            date: form.date,
+            product,
+            kg,
+            formulaSnapshot: (p?.formula || []).map((part: R) => ({ ...part })),
+          });
         }}
-        heads={["تاریخ", "محصول", "وزن"]}
+        heads={["تاریخ", "محصول", "وزن", "عملیات"]}
         rows={data.mixes.map((x: R) => [
           toFaDate(x.date),
           x.product,
           x.kg,
+          rowActions("mixes", x, x, "این تولید حذف شود؟ موجودی محصول و اجزای رُست‌شده تغییر می‌کند."),
         ])}
       />
     );
@@ -1597,14 +1904,17 @@ export default function CoffeeApp() {
       <Crud
         title="محصول و نسخه محرمانه (کنترل گونه ۸۰/۲۰ در نسخه)"
         note={`جمع: ${sum}٪ — سه یا چهار جزء مجاز؛ فرمول روی فاکتور نمی‌آید.`}
+        editing={editing?.collection === "products"}
+        cancel={() => { resetForm(); setPcts([70, 20, 10, 0]); }}
         fields={
           <>
             {inp("name", "نام")}
-            {inp("price", "قیمت فروش هر کیلو (هزار تومان)", "number")}
+            {inp("price", "قیمت فروش هر کیلو (هزار تومان)", "money-thousand")}
             {[0, 1, 2, 3].map((i) => (
               <label key={i}>
                 جزء {i + 1}
                 <select
+                  value={form[`b${i}`] || beans[i]}
                   onChange={(e) =>
                     setForm({ ...form, [`b${i}`]: e.target.value })
                   }
@@ -1632,19 +1942,29 @@ export default function CoffeeApp() {
             return setMsg("نام، قیمت مثبت و فرمول ۱۰۰٪ الزامی است");
           if (isLikelyTomanEnteredAsThousand(form.price))
             return setMsg(thousandTomanHint);
-          if (data.products.some((x: R) => String(x.name).trim() === name))
+          if (data.products.some((x: R) =>
+            !(
+              editing?.collection === "products" &&
+              String(x.id) === editing.id
+            ) && String(x.name).trim() === name,
+          ))
             return setMsg("نام محصول تکراری است");
-          const id =
+          const previousProduct = editing?.collection === "products"
+              ? data.products.find((row: R) => String(row.id) === editing.id)
+              : null,
+            id =
+              previousProduct?.id ||
               globalThis.crypto?.randomUUID?.() ||
               `${Date.now()}-${Math.random()}`,
             price = Math.round(+form.price * 1000),
+            formula = pcts
+              .map((pct, i) => ({ bean: form[`b${i}`] || beans[i], pct }))
+              .filter((x) => x.pct > 0),
             product = {
               id,
               name,
               price,
-              formula: pcts
-                .map((pct, i) => ({ bean: form[`b${i}`] || beans[i], pct }))
-                .filter((x) => x.pct > 0),
+              formula,
             },
             initialPrice = {
               id:
@@ -1657,15 +1977,52 @@ export default function CoffeeApp() {
               recordedAt: new Date().toISOString(),
               source: "manual",
             };
-          setData({
-            ...data,
-            products: [...data.products, product],
+          if (previousProduct) {
+            for (const affectedBean of beans) {
+              const produced = data.roasts
+                  .filter((row: R) => row.bean === affectedBean)
+                  .reduce((total: number, row: R) => total + (+row.input || 0) * 0.88, 0),
+                consumed = data.mixes.reduce((total: number, mix: R) => {
+                  const recipe = mix.formulaSnapshot ||
+                    data.products.find((row: R) => row.name === mix.product)?.formula || [];
+                  const pct = recipe.find((part: R) => part.bean === affectedBean)?.pct || 0;
+                  return total + (+mix.kg || 0) * pct / 100;
+                }, 0);
+              if (consumed > produced + 1e-9)
+                return setMsg(`فرمول قابل ذخیره نیست؛ موجودی رُست ${affectedBean} برای سوابق تولید قبلی کافی نیست.`);
+            }
+          }
+          setData((current: R) => ({
+            ...current,
+            products: previousProduct
+              ? current.products.map((row: R) => String(row.id) === String(id) ? product : row)
+              : [...current.products, product],
+            mixes: previousProduct
+              ? current.mixes.map((row: R) =>
+                  row.product === previousProduct.name
+                    ? {
+                        ...row,
+                        product: name,
+                        formulaSnapshot: row.formulaSnapshot ||
+                          (previousProduct.formula || []).map((part: R) => ({ ...part })),
+                      }
+                    : row,
+                )
+              : current.mixes,
+            sales: previousProduct?.name !== name
+              ? current.sales.map((row: R) => row.product === previousProduct?.name ? { ...row, product: name } : row)
+              : current.sales,
             priceHistory: upsertDailyProductPrice(
-              data.priceHistory || [],
+              (current.priceHistory || []).map((row: R) =>
+                String(row.productId) === String(id) || row.product === previousProduct?.name
+                  ? { ...row, productId: String(id), product: name }
+                  : row,
+              ),
               initialPrice,
             ),
-          });
-          setForm({});
+          }));
+          setPcts([70, 20, 10, 0]);
+          resetForm();
           setMsg("محصول و قیمت اولیه ذخیره شد");
         }}
         heads={["محصول", "قیمت", "فرمول محرمانه", "عملیات"]}
@@ -1673,10 +2030,23 @@ export default function CoffeeApp() {
           x.name,
           `${fThousandToman(x.price)} هزار تومان`,
           x.formula.map((q: R) => `${q.bean} ${q.pct}٪`).join(" + "),
-          <button
-            className="link"
-            key={`${x.id}-delete`}
-            onClick={() => {
+          <div className="row-actions" key={`${x.id}-actions`}>
+            <button
+              type="button"
+              className="link"
+              onClick={() => {
+                setPcts([0, 1, 2, 3].map((index) => Number(x.formula[index]?.pct || 0)));
+                startEdit("products", x, {
+                  ...x,
+                  price: Number(x.price || 0) / 1000,
+                  ...Object.fromEntries([0, 1, 2, 3].map((index) => [`b${index}`, x.formula[index]?.bean || beans[index]])),
+                });
+              }}
+            >ویرایش</button>
+            <button
+              type="button"
+              className="link danger"
+              onClick={() => {
               if (
                 data.mixes.some((m: R) => m.product === x.name) ||
                 data.sales.some((s: R) => s.product === x.name)
@@ -1692,10 +2062,9 @@ export default function CoffeeApp() {
                       row.product !== x.name,
                   ),
                 });
-            }}
-          >
-            حذف
-          </button>,
+              }}
+            >حذف</button>
+          </div>,
         ])}
       />
     );
@@ -1972,22 +2341,17 @@ export default function CoffeeApp() {
                 ))}
               </select>
             </label>
-            <label>
-              قیمت فروش هر کیلو (هزار تومان)
-              <input
-                required
-                type="number"
-                min="1"
-                step="1"
-                value={priceValue}
-                onChange={(event) =>
-                  setForm((current: R) => ({
-                    ...current,
-                    priceValue: event.target.value,
-                  }))
-                }
-              />
-            </label>
+            <MoneyInput
+              label="قیمت فروش هر کیلو"
+              value={priceValue === "" ? null : Number(priceValue)}
+              onValueChange={(value) =>
+                setForm((current: R) => ({ ...current, priceValue: value }))
+              }
+              unit="هزار تومان"
+              example="۱٬۲۵۰"
+              min={1}
+              maxFractionDigits={0}
+            />
             <label>
               هدف موجودی (کیلو، اختیاری)
               <input
@@ -2173,6 +2537,7 @@ export default function CoffeeApp() {
                     <th>محصول</th>
                     <th>قیمت هر کیلو (هزار تومان)</th>
                     <th>روش ثبت</th>
+                    <th>عملیات</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -2191,6 +2556,48 @@ export default function CoffeeApp() {
                         {fThousandToman(Number(row.priceToman ?? row.price))} هزار تومان
                       </td>
                       <td>{row.source === "online" ? "آنلاین" : "دستی"}</td>
+                      <td>
+                        <div className="row-actions">
+                          <button
+                            type="button"
+                            className="link"
+                            onClick={() => {
+                              setForm({
+                                ...freshForm(),
+                                priceProductId: String(row.productId || data.products.find((product: R) => product.name === row.product)?.id || ""),
+                                priceDate: row.date,
+                                priceValue: Number(row.priceToman ?? row.price) / 1000,
+                              });
+                              window.scrollTo({ top: 0, behavior: "smooth" });
+                              setMsg("قیمت را اصلاح و ثبت کنید؛ رکورد همان روز جایگزین می‌شود");
+                            }}
+                          >ویرایش</button>
+                          <button
+                            type="button"
+                            className="link danger"
+                            onClick={() => {
+                              if (!confirm("این سابقه قیمت حذف شود؟ قیمت جاری محصول از آخرین سابقه باقی‌مانده محاسبه می‌شود.")) return;
+                              const product = data.products.find(
+                                  (item: R) => String(item.id) === String(row.productId) || item.name === row.product,
+                                ),
+                                remaining = (data.priceHistory || []).filter((item: R) => item !== row),
+                                nextPrice = product
+                                  ? getEffectiveProductPrice(remaining, product, 0, localIsoDate()).price
+                                  : 0;
+                              setData({
+                                ...data,
+                                priceHistory: remaining,
+                                products: data.products.map((item: R) =>
+                                  product && String(item.id) === String(product.id)
+                                    ? { ...item, price: nextPrice }
+                                    : item,
+                                ),
+                              });
+                              setMsg("سابقه قیمت حذف شد");
+                            }}
+                          >حذف</button>
+                        </div>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -2202,13 +2609,20 @@ export default function CoffeeApp() {
     );
   }
   function Sales() {
-    const product = form.product || data.products[0]?.name,
+    const editingSale =
+        editing?.collection === "sales"
+          ? data.sales.find((sale: R) => String(sale.id) === editing.id)
+          : null,
+      product = form.product || data.products[0]?.name,
       customerName = form.customer || data.customers[0]?.name,
       customer = data.customers.find((x: R) => x.name === customerName),
       address = form.address || customer?.addresses?.[0] || "",
       roastLevel = form.roastLevel || roastLevels[0],
       shippingPayer = form.shippingPayer || "با قهوه بحار",
       shippingCost = Math.max(+form.shippingCost || 0, 0),
+      dueDate =
+        form.dueDate ||
+        isoAddDays(form.date || localIsoDate(), Number(data.settings.reminder || 7)),
       kg = +form.kg || 0,
       pricePerKg =
         +data.products.find((x: R) => x.name === product)?.price || 0,
@@ -2216,13 +2630,18 @@ export default function CoffeeApp() {
       total = productTotal + (shippingPayer === "با مشتری" ? shippingCost : 0),
       ok =
         isIsoDate(form.date) &&
+        isIsoDate(dueDate) &&
         kg > 0 &&
         productTotal > 0 &&
         Boolean(customerName) &&
-        (C.final[product] || 0) >= kg;
+        (C.final[product] || 0) +
+          (editingSale?.product === product ? +editingSale.kg || 0 : 0) >=
+          kg;
     return (
       <Crud
         title="فروش از موجودی محصول نهایی"
+        editing={editing?.collection === "sales"}
+        cancel={resetForm}
         note={
           !ok && kg
             ? "وزن، مبلغ یا موجودی محصول معتبر نیست."
@@ -2231,6 +2650,11 @@ export default function CoffeeApp() {
         fields={
           <>
             {inp("date", "تاریخ", "date")}
+            <JalaliDateInput
+              label="سررسید پرداخت"
+              value={dueDate}
+              onChange={(value) => setForm({ ...form, dueDate: value })}
+            />
             {sel(
               "product",
               "محصول",
@@ -2249,18 +2673,14 @@ export default function CoffeeApp() {
               "با قهوه بحار",
               "با مشتری",
             ])}
-            <label>
-              مبلغ ارسال (میلیون تومان، اختیاری)
-              <input
-                type="number"
-                min="0"
-                step="any"
-                value={form.shippingCost ?? ""}
-                onChange={(e) =>
-                  setForm({ ...form, shippingCost: +e.target.value })
-                }
-              />
-            </label>
+            <MoneyInput
+              label="مبلغ ارسال"
+              value={form.shippingCost ?? null}
+              onValueChange={(value) => setForm({ ...form, shippingCost: value })}
+              unit="میلیون تومان"
+              example="۱٫۵"
+              required={false}
+            />
             <label>
               قیمت هر کیلو (هزار تومان)
               <input readOnly value={fThousandToman(pricePerKg)} />
@@ -2277,11 +2697,13 @@ export default function CoffeeApp() {
               "فروش ثبت نشد: تاریخ شمسی معتبر، مقدار مثبت و موجودی کافی لازم است",
             );
           const saleId =
+              editingSale?.id ||
               globalThis.crypto?.randomUUID?.() ||
               `${Date.now()}-${Math.random()}`,
             sale = {
               id: saleId,
               date: form.date,
+              dueDate,
               product,
               customer: customerName,
               address,
@@ -2304,29 +2726,54 @@ export default function CoffeeApp() {
                     title: `ارسال سفارش ${customerName}`,
                     amount: shippingCost,
                     saleId,
+                    category: EXPENSE_CATEGORIES.SHIPPING,
                   }
                 : null;
-          setData({
-            ...data,
-            sales: [...data.sales, sale],
-            expenses: shippingExpense
-              ? [...data.expenses, shippingExpense]
-              : data.expenses,
+          setData((current: R) => {
+            const sales = editingSale
+                ? current.sales.map((row: R) => String(row.id) === String(saleId) ? sale : row)
+                : [...current.sales, sale],
+              existingShipping = current.expenses.find((row: R) => String(row.saleId) === String(saleId)),
+              expensesWithoutShipping = current.expenses.filter(
+                (row: R) => String(row.saleId) !== String(saleId),
+              ),
+              expenses = shippingExpense
+                ? [...expensesWithoutShipping, { ...shippingExpense, id: existingShipping?.id || shippingExpense.id }]
+                : expensesWithoutShipping;
+            return { ...current, sales, expenses };
           });
-          setForm({});
+          resetForm();
           setMsg("فروش و فاکتور ذخیره شد");
         }}
-        heads={["تاریخ", "مشتری", "محصول", "رُست", "وزن", "مبلغ", "فاکتور"]}
+        heads={["تاریخ", "سررسید", "مشتری", "محصول", "رُست", "وزن", "مبلغ", "فاکتور", "عملیات"]}
         rows={data.sales.map((x: R) => [
           toFaDate(x.date),
+          x.dueDate ? toFaDate(x.dueDate) : "—",
           x.customer,
           x.product,
           x.roastLevel || "—",
           x.kg,
           fm(x.total),
           <button className="link" key={x.id} onClick={() => invoice(x)}>
-            چاپ
+            مشاهده / اشتراک
           </button>,
+          <div className="row-actions" key={`${x.id}-actions`}>
+            <button type="button" className="link" onClick={() => startEdit("sales", x, x)}>ویرایش</button>
+            <button
+              type="button"
+              className="link danger"
+              onClick={() => {
+                if (!confirm("این فاکتور حذف شود؟ موجودی، مطالبات و سود تغییر می‌کند. اگر دریافت مرتبط ثبت شده باشد به اعتبار مشتری تبدیل خواهد شد.")) return;
+                setData((current: R) => ({
+                  ...current,
+                  sales: current.sales.filter((sale: R) => String(sale.id) !== String(x.id)),
+                  expenses: current.expenses.filter((expense: R) => String(expense.saleId) !== String(x.id)),
+                }));
+                resetForm();
+                setMsg("فاکتور حذف شد");
+              }}
+            >حذف</button>
+          </div>,
         ])}
       />
     );
@@ -2354,6 +2801,16 @@ export default function CoffeeApp() {
         ["split", "سهم شما از مانده (%)"],
         ["reminder", "یادآوری چک (روز)"],
       ],
+      downloadBackup = (snapshot: R, suffix = "manual") => {
+        const url = URL.createObjectURL(
+            new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json" }),
+          ),
+          anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = `bahar-backup-${localIsoDate()}-${suffix}.json`;
+        anchor.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      },
       restore = (file: File) => {
         const r = new FileReader();
         r.onload = () => {
@@ -2371,6 +2828,9 @@ export default function CoffeeApp() {
               ];
             if (!x?.settings || !required.every((k) => Array.isArray(x[k])))
               throw new Error();
+            if (!confirm("بازیابی، داده فعلی فضای مشترک را جایگزین می‌کند. ابتدا یک بکاپ خودکار دانلود شود و سپس ادامه دهیم؟"))
+              return setMsg("بازیابی لغو شد؛ داده فعلی تغییری نکرد");
+            downloadBackup(data, "pre-restore");
             setData(migrate(x));
             setMsg("بکاپ با موفقیت بازیابی شد");
           } catch {
@@ -2380,7 +2840,7 @@ export default function CoffeeApp() {
         r.readAsText(file);
       };
     return (
-      <Card title="تنظیمات محلی و بکاپ">
+      <Card title="تنظیمات و بکاپ فضای مشترک">
         <div className="settings">
           {keys.map(([k, l]: string[]) => (
             <label key={k}>
@@ -2394,26 +2854,28 @@ export default function CoffeeApp() {
           {numbers.map(([k, l]: string[]) => (
             <label key={k}>
               {l}
-              <input
-                type="number"
-                min="0"
-                step="any"
-                value={data.settings[k]}
-                onChange={(e) => set(k, +e.target.value)}
+                  <input
+                    type="number"
+                    min="0"
+                    max={k === "reminder" ? 365 : 100}
+                    step="any"
+                    value={data.settings[k]}
+                    onChange={(e) =>
+                      set(
+                        k,
+                        Math.min(
+                          Math.max(+e.target.value || 0, 0),
+                          k === "reminder" ? 365 : 100,
+                        ),
+                      )
+                    }
               />
             </label>
           ))}
         </div>
         <div className="backup">
           <button
-            onClick={() => {
-              const a = document.createElement("a");
-              a.href = URL.createObjectURL(
-                new Blob([JSON.stringify(data, null, 2)]),
-              );
-              a.download = "bahar-backup.json";
-              a.click();
-            }}
+            onClick={() => downloadBackup(data)}
           >
             دانلود JSON
           </button>
@@ -2430,17 +2892,24 @@ export default function CoffeeApp() {
           </label>
           <button
             className="danger"
-            onClick={() =>
-              confirm("همه داده‌های عملیاتی پاک شوند؟ تنظیمات کسب‌وکار حفظ می‌شود.") &&
-              setData({ ...structuredClone(defaults), settings: data.settings })
-            }
+            onClick={() => {
+              const phrase = prompt(
+                "این کار همه داده‌های عملیاتی فضای مشترک را پاک می‌کند. برای تأیید دقیقاً بنویسید: پاک کردن همه داده‌ها",
+              );
+              if (phrase !== "پاک کردن همه داده‌ها")
+                return setMsg("پاک‌سازی لغو شد؛ عبارت تأیید درست وارد نشد");
+              downloadBackup(data, "pre-clear");
+              setData({ ...structuredClone(defaults), settings: data.settings });
+              resetForm();
+              setMsg("داده‌های عملیاتی پاک شد؛ بکاپ قبل از حذف دانلود شده است");
+            }}
           >
             پاک‌کردن داده‌های عملیاتی
           </button>
         </div>
         {window.baharDesktop&&<div className="desktop-tools"><h2>SQLite دسکتاپ</h2><p>{desktopStatus} · نسخه {desktopRevision}</p><small>{desktopInfo?.dbPath}</small><div className="backup"><button onClick={async()=>{try{const b=await window.baharDesktop!.backupNow();setMsg(`بکاپ ساخته شد: ${b.path}`)}catch{setMsg("خطا در بکاپ SQLite")}}}>بکاپ اکنون</button><button onClick={async()=>{try{const h=await window.baharDesktop!.health();setMsg(h.quickCheck?.[0]?.quick_check==="ok"?"سلامت SQLite تأیید شد":"SQLite نیاز به بررسی دارد")}catch{setMsg("خطا در بررسی سلامت")}}}>بررسی سلامت</button><button onClick={async()=>{if(restoreInProgressRef.current)return;restoreInProgressRef.current=true;try{await desktopSaveQueueRef.current.catch(()=>{});const list=await window.baharDesktop!.listBackups(),last=list[0];if(!last)return setMsg("بکاپی موجود نیست");if(confirm(`بازیابی ${last.path}؟`)){const r=await window.baharDesktop!.restoreBackup(last.path),restored=migrate(r.state);latestDataRef.current=restored;setData(restored);setDesktopRevision(r.revision);desktopRevisionRef.current=r.revision;setMsg("بکاپ SQLite بازیابی شد")}}catch{setMsg("بازیابی SQLite ناموفق بود")}finally{restoreInProgressRef.current=false}}}>بازیابی آخرین بکاپ</button></div></div>}
         <p className="hint">
-          {window.baharDesktop?"اطلاعات فقط در SQLite محلی و بکاپ‌های رمزنگاری‌نشده دستگاه شما ذخیره می‌شود؛ از فایل‌ها محافظت کنید.":"اطلاعات فقط در localStorage همین مرورگر ذخیره می‌شود و در کد عمومی وجود ندارد."}
+          داده‌ها در فضای مشترک امن دو حساب مجاز همگام می‌شوند؛ نسخه دسکتاپ علاوه بر آن یک آینه SQLite محلی دارد. فایل JSON شامل اطلاعات مالی است و باید محرمانه نگهداری شود.
         </p>
       </Card>
     );
@@ -2500,7 +2969,7 @@ function LoginGate() {
   );
 }
 
-function Crud({ title, note, fields, save, heads, rows }: R) {
+function Crud({ title, note, fields, save, heads, rows, editing, cancel }: R) {
   return (
     <>
       <div className="card form-card">
@@ -2513,7 +2982,14 @@ function Crud({ title, note, fields, save, heads, rows }: R) {
           }}
         >
           {fields}
-          <button>ذخیره</button>
+          <div className="form-actions">
+            <button>{editing ? "ثبت تغییرات" : "ذخیره"}</button>
+            {editing && (
+              <button type="button" className="secondary" onClick={cancel}>
+                انصراف از ویرایش
+              </button>
+            )}
+          </div>
         </form>
       </div>
       <div className="card table">
@@ -2526,13 +3002,15 @@ function Crud({ title, note, fields, save, heads, rows }: R) {
             </tr>
           </thead>
           <tbody>
-            {rows.map((r: any[], i: number) => (
+            {rows.length ? rows.map((r: any[], i: number) => (
               <tr key={i}>
                 {r.map((v, j) => (
                   <td key={j}>{v}</td>
                 ))}
               </tr>
-            ))}
+            )) : (
+              <tr><td className="empty-row" colSpan={Math.max(heads.length, 1)}>هنوز رکوردی ثبت نشده است.</td></tr>
+            )}
           </tbody>
         </table>
       </div>
@@ -2544,6 +3022,14 @@ function Card({ title, children }: R) {
     <div className="card">
       <h2>{title}</h2>
       {children}
+    </div>
+  );
+}
+function KpiCard({ label, value, tone = "" }: R) {
+  return (
+    <div className={`kpi-card ${tone}`}>
+      <span>{label}</span>
+      <strong>{value}</strong>
     </div>
   );
 }
