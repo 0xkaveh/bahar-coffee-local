@@ -1,0 +1,62 @@
+.menu-backdrop {
+  display: none;
+}
+
+@media (max-width: 700px) {
+  .app > aside {
+    width: min(82vw, 300px);
+    transform: translateX(105%);
+    transition: transform 0.2s ease;
+    box-shadow: -16px 0 35px #1b100d38;
+  }
+
+  .app.menu-open > aside {
+    transform: none;
+  }
+
+  .menu-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 20;
+    border: 0;
+    background: #1d140f8c;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s ease;
+  }
+
+  .app.menu-open > .menu-backdrop {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .main header {
+    gap: 8px;
+  }
+
+  .main header h1 {
+    min-width: 0;
+    text-align: center;
+    font-size: clamp(17px, 5vw, 21px);
+    line-height: 1.35;
+  }
+
+  .hamb,
+  .quick {
+    flex: 0 0 auto;
+  }
+
+  .quick {
+    white-space: nowrap;
+  }
+
+  .table {
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+  }
+
+  .table table {
+    min-width: max-content;
+  }
+}

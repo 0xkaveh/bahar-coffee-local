@@ -13,7 +13,7 @@ async function render() {
   );
 }
 
-test("server-renders the Bahar Coffee dashboard", async () => {
+test("server-renders the secure Bahar Coffee shell", async () => {
   const response = await render();
   assert.equal(response.status, 200);
   assert.match(response.headers.get("content-type") ?? "", /^text\/html\b/i);
@@ -22,11 +22,8 @@ test("server-renders the Bahar Coffee dashboard", async () => {
   assert.match(html, /<html lang="fa" dir="rtl">/i);
   assert.match(html, /<title>داشبورد قهوه بحار<\/title>/i);
   assert.match(html, /مدیریت مالی، فروش و انبار قهوه بحار/);
-  assert.match(html, /داشبورد/);
-  assert.match(html, /خرید دانه/);
-  assert.match(html, /فروش و فاکتورها/);
-  assert.match(html, /گزارش‌ها/);
-  assert.match(html, /\.\/bahar-coffee-logo\.png/);
+  assert.match(html, /cloud-loading/);
+  assert.match(html, /در حال بررسی ورود امن/);
 });
 
 test("keeps desktop persistence sandboxed and private data out of source", async () => {
@@ -64,6 +61,12 @@ test("keeps desktop persistence sandboxed and private data out of source", async
   assert.match(coffeeApp, /restoreInProgressRef\.current/);
   assert.match(coffeeApp, /await desktopSaveQueueRef\.current\.catch/);
   assert.match(coffeeApp, /تاریخ قیمت نمی‌تواند آینده باشد/);
+  assert.match(coffeeApp, /قیمت فروش هر کیلو \(هزار تومان\)/);
+  assert.match(coffeeApp, /قیمت هر کیلو \(هزار تومان\)/);
+  assert.match(coffeeApp, /Math\.round\(\+form\.price \* 1000\)/);
+  assert.match(coffeeApp, /price = Math\.round\(priceThousand \* 1000\)/);
+  assert.doesNotMatch(coffeeApp, /قیمت فروش هر کیلو \(تومان\)/);
+  assert.doesNotMatch(coffeeApp, /قیمت هر کیلو \(میلیون تومان\)/);
   assert.match(coffeeApp, /aria-sort=/);
   assert.match(coffeeApp, /sortSupplierRows/);
   assert.match(coffeeApp, /signInWithPassword/);

@@ -241,8 +241,14 @@ const f = (n: number) =>
   new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 1 }).format(n);
 const fm = (n: number) =>
   new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 3 }).format(n);
-const ft = (n: number) =>
-  new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 0 }).format(n);
+const fThousandToman = (toman: number) =>
+  new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 3 }).format(
+    Number(toman) / 1000,
+  );
+const isLikelyTomanEnteredAsThousand = (value: unknown) =>
+  Number(value) >= 100_000;
+const thousandTomanHint =
+  "قیمت را به هزار تومان وارد کنید؛ مثلاً ۱۲۷۰ یعنی ۱٬۲۷۰٬۰۰۰ تومان";
 const deltaLabel = (value: number | null) =>
   value == null ? "سابقه کافی نیست" : `${value > 0 ? "+" : ""}${f(value)}٪`;
 const supplierFetchErrorFa = (code: string) =>
@@ -322,6 +328,7 @@ export default function CoffeeApp() {
     [session, setSession] = useState<R | null>(null),
     [cloudReady, setCloudReady] = useState(false),
     [cloudStatus, setCloudStatus] = useState("در حال اتصال…"),
+    [mobileMenuOpen, setMobileMenuOpen] = useState(false),
     [supplierSort, setSupplierSort] = useState<{
       key: string;
       direction: "asc" | "desc";
@@ -331,6 +338,15 @@ export default function CoffeeApp() {
     applyingCloudStateRef = useRef(false),
     priceSyncingRef = useRef(false),
     restoreInProgressRef = useRef(false);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMobileMenuOpen(false);
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [mobileMenuOpen]);
   const desktopSaveQueueRef=useRef<Promise<any>>(Promise.resolve()),latestDataRef=useRef(data);
   const queueDesktopSave=(snapshot:R)=>{const api=window.baharDesktop;if(!api||restoreInProgressRef.current)return Promise.resolve();const task=desktopSaveQueueRef.current.catch(()=>{}).then(async()=>{const r=await api.saveState(snapshot,desktopRevisionRef.current);desktopRevisionRef.current=r.revision;setDesktopRevision(r.revision);setDesktopStatus("SQLite فعال");return r});desktopSaveQueueRef.current=task.catch(()=>{setDesktopStatus("SQLite خطا")});return task};
   const runSupplierSync = useCallback(async (automatic = false) => {
@@ -470,9 +486,11 @@ export default function CoffeeApp() {
   useEffect(() => {
     if (!authReady || !session?.user?.id || !desktopReady) return;
     let active = true;
-    setCloudReady(false);
-    setCloudStatus("در حال دریافت اطلاعات مشترک…");
     void (async () => {
+      await Promise.resolve();
+      if (!active) return;
+      setCloudReady(false);
+      setCloudStatus("در حال دریافت اطلاعات مشترک…");
       const { data: cloudRow, error } = await supabase
         .from("bahar_workspaces")
         .select("state,revision,updated_at")
@@ -745,8 +763,8 @@ export default function CoffeeApp() {
       </div>
     );
   return (
-    <main className="app" dir="rtl">
-      <aside>
+    <main className={`app${mobileMenuOpen ? " menu-open" : ""}`} dir="rtl">
+      <aside id="app-navigation">
         <div className="brand">
           <img src="./bahar-coffee-logo.png" alt="" />
           <div>
@@ -757,10 +775,12 @@ export default function CoffeeApp() {
         <nav>
           {nav.map((n, i) => (
             <button
+              type="button"
               className={page === n ? "on" : ""}
               onClick={() => {
                 setForm({});
                 setPage(n);
+                setMobileMenuOpen(false);
               }}
               key={n}
             >
@@ -777,11 +797,21 @@ export default function CoffeeApp() {
           </button>
         </div>
       </aside>
+      <button
+        type="button"
+        className="menu-backdrop"
+        aria-label="بستن منو"
+        onClick={() => setMobileMenuOpen(false)}
+      />
       <section className="main">
         <header>
           <button
+            type="button"
             className="hamb"
-            onClick={() => document.body.classList.toggle("menu-open")}
+            aria-label={mobileMenuOpen ? "بستن منو" : "باز کردن منو"}
+            aria-controls="app-navigation"
+            aria-expanded={mobileMenuOpen}
+            onClick={() => setMobileMenuOpen((open) => !open)}
           >
             ☰
           </button>
@@ -830,7 +860,7 @@ export default function CoffeeApp() {
                 <thead>
                   <tr>
                     <th>محصول</th>
-                    <th>قیمت/kg</th>
+                    <th>قیمت/kg (هزار تومان)</th>
                     <th>وزن</th>
                     <th>مبلغ کل</th>
                   </tr>
@@ -839,14 +869,14 @@ export default function CoffeeApp() {
                   <tr>
                     <td>{selectedInvoice.product}</td>
                     <td>
-                      {f(
+                      {fThousandToman(
                         selectedInvoice.pricePerKg ||
                           data.products.find(
                             (p: R) => p.name === selectedInvoice.product,
                           )?.price ||
                           0,
                       )}{" "}
-                      تومان
+                      هزار تومان
                     </td>
                     <td>{selectedInvoice.kg} کیلو</td>
                     <td>
@@ -942,7 +972,7 @@ export default function CoffeeApp() {
       return (
         <>
           <div className="demo">
-            داده آزمایشی — اطلاعات فقط روی دستگاه شماست.
+            فضای کاری مشترک — اطلاعات بین دو حساب مجاز همگام می‌شود.
           </div>
            <div className="stats">
              <S t="سبز" v={C.green} />
@@ -1047,19 +1077,20 @@ export default function CoffeeApp() {
       return (
         <Crud
           title="ثبت خرید"
+          note={thousandTomanHint}
           fields={
             <>
               {inp("date", "تاریخ", "date")}
               {sel("bean", "دانه", beans)}
               {inp("kg", "وزن", "number")}
-              {inp("unitPriceMillion", "قیمت هر کیلو (میلیون تومان)", "number")}
+              {inp("unitPriceThousand", "قیمت هر کیلو (هزار تومان)", "number")}
               <label>
                 مبلغ کل (میلیون تومان)
                 <input
                   readOnly
                   value={
-                    form.kg && form.unitPriceMillion
-                      ? fm(+form.kg * +form.unitPriceMillion)
+                    form.kg && form.unitPriceThousand
+                      ? fm((+form.kg * +form.unitPriceThousand) / 1000)
                       : "—"
                   }
                 />
@@ -1070,25 +1101,52 @@ export default function CoffeeApp() {
             if (
               !isIsoDate(form.date) ||
               !(+form.kg > 0) ||
-              !(+form.unitPriceMillion > 0)
+              !(+form.unitPriceThousand > 0)
             )
               return setMsg("تاریخ شمسی معتبر، وزن و مبلغ مثبت الزامی است");
+            if (isLikelyTomanEnteredAsThousand(form.unitPriceThousand))
+              return setMsg(thousandTomanHint);
             add("purchases", {
               date: form.date,
               bean: form.bean || beans[0],
               kg: +form.kg,
-              unitPriceToman: Math.round(+form.unitPriceMillion * 1e6),
-              totalToman: Math.round(+form.kg * +form.unitPriceMillion * 1e6),
-              total: +form.kg * +form.unitPriceMillion,
+              unitPriceToman: Math.round(+form.unitPriceThousand * 1000),
+              totalToman: Math.round(+form.kg * +form.unitPriceThousand * 1000),
+              total: (+form.kg * +form.unitPriceThousand) / 1000,
             });
           }}
-          heads={["تاریخ", "دانه", "وزن", "قیمت/kg تومان", "مبلغ کل میلیون"]}
+          heads={[
+            "تاریخ",
+            "دانه",
+            "وزن",
+            "قیمت/kg (هزار تومان)",
+            "مبلغ کل میلیون",
+            "عملیات",
+          ]}
           rows={data.purchases.map((x: R) => [
             toFaDate(x.date),
             x.bean,
             x.kg,
-            x.unitPriceToman || Math.round((x.total * 1e6) / x.kg),
+            fThousandToman(
+              x.unitPriceToman || Math.round((x.total * 1e6) / x.kg),
+            ),
             x.totalToman ? x.totalToman / 1e6 : x.total,
+            <button
+              type="button"
+              className="link"
+              key={`${x.id}-delete`}
+              onClick={() => {
+                if (!confirm("این خرید حذف شود؟ موجودی و محاسبات هزینه تغییر می‌کند."))
+                  return;
+                setData({
+                  ...data,
+                  purchases: data.purchases.filter((purchase: R) => purchase !== x),
+                });
+                setMsg("خرید حذف شد");
+              }}
+            >
+              حذف
+            </button>,
           ])}
         />
       );
@@ -1542,7 +1600,7 @@ export default function CoffeeApp() {
         fields={
           <>
             {inp("name", "نام")}
-            {inp("price", "قیمت فروش هر کیلو (تومان)", "number")}
+            {inp("price", "قیمت فروش هر کیلو (هزار تومان)", "number")}
             {[0, 1, 2, 3].map((i) => (
               <label key={i}>
                 جزء {i + 1}
@@ -1572,12 +1630,14 @@ export default function CoffeeApp() {
           const name = String(form.name || "").trim();
           if (!name || !(+form.price > 0) || sum !== 100)
             return setMsg("نام، قیمت مثبت و فرمول ۱۰۰٪ الزامی است");
+          if (isLikelyTomanEnteredAsThousand(form.price))
+            return setMsg(thousandTomanHint);
           if (data.products.some((x: R) => String(x.name).trim() === name))
             return setMsg("نام محصول تکراری است");
           const id =
               globalThis.crypto?.randomUUID?.() ||
               `${Date.now()}-${Math.random()}`,
-            price = +form.price,
+            price = Math.round(+form.price * 1000),
             product = {
               id,
               name,
@@ -1611,7 +1671,7 @@ export default function CoffeeApp() {
         heads={["محصول", "قیمت", "فرمول محرمانه", "عملیات"]}
         rows={data.products.map((x: R) => [
           x.name,
-          x.price,
+          `${fThousandToman(x.price)} هزار تومان`,
           x.formula.map((q: R) => `${q.bean} ${q.pct}٪`).join(" + "),
           <button
             className="link"
@@ -1648,7 +1708,9 @@ export default function CoffeeApp() {
         (product: R) => String(product.id) === selectedProductId,
       ),
       priceDate = form.priceDate ?? localIsoDate(),
-      priceValue = form.priceValue ?? selectedProduct?.price ?? "",
+      priceValue =
+        form.priceValue ??
+        (selectedProduct?.price ? selectedProduct.price / 1000 : ""),
       stockTargetValue =
         form.stockTargetKg ?? selectedProduct?.stockTargetKg ?? "",
       pricedProducts = data.products.filter(
@@ -1758,7 +1820,7 @@ export default function CoffeeApp() {
         ["contact", "شماره / آیدی"],
         ["link", "لینک عمومی"],
         ["item", "محصول یا دانه"],
-        ["price", "قیمت هر کیلو"],
+        ["price", "قیمت هر کیلو (هزار تومان)"],
         ["observedAt", "تاریخ منبع"],
         ["fetchedAt", "تاریخ دریافت"],
         ["status", "وضعیت"],
@@ -1775,15 +1837,18 @@ export default function CoffeeApp() {
       }));
 
     const savePrice = () => {
-      const price = Number(priceValue),
+      const priceThousand = Number(priceValue),
+        price = Math.round(priceThousand * 1000),
         stockTargetKg = Number(stockTargetValue),
         today = localIsoDate();
       if (isIsoDate(priceDate) && priceDate > today)
         return setMsg("تاریخ قیمت نمی‌تواند آینده باشد");
+      if (isLikelyTomanEnteredAsThousand(priceThousand))
+        return setMsg(thousandTomanHint);
       if (
         !selectedProduct ||
         !isIsoDate(priceDate) ||
-        !(price > 0) ||
+        !(priceThousand > 0) ||
         (stockTargetValue !== "" && !(stockTargetKg > 0))
       )
         return setMsg("محصول، تاریخ معتبر و قیمت مثبت الزامی است");
@@ -1830,7 +1895,7 @@ export default function CoffeeApp() {
         ...current,
         priceProductId: productId,
         priceDate,
-        priceValue: String(latestPrice),
+        priceValue: String(latestPrice / 1000),
         stockTargetKg: stockTargetValue,
       }));
       setMsg(existedToday ? "قیمت همین روز ویرایش شد" : "قیمت جدید ثبت شد");
@@ -1891,7 +1956,9 @@ export default function CoffeeApp() {
                   setForm((current: R) => ({
                     ...current,
                     priceProductId: id,
-                    priceValue: product?.price ? String(product.price) : "",
+                    priceValue: product?.price
+                      ? String(product.price / 1000)
+                      : "",
                     stockTargetKg: product?.stockTargetKg
                       ? String(product.stockTargetKg)
                       : "",
@@ -1906,7 +1973,7 @@ export default function CoffeeApp() {
               </select>
             </label>
             <label>
-              قیمت فروش هر کیلو (تومان)
+              قیمت فروش هر کیلو (هزار تومان)
               <input
                 required
                 type="number"
@@ -2030,7 +2097,7 @@ export default function CoffeeApp() {
                       <td>{row.item}</td>
                       <td>
                         {row.price > 0
-                          ? `${row.unitUnconfirmed ? "≈ " : ""}${ft(row.price)} تومان`
+                          ? `${row.unitUnconfirmed ? "≈ " : ""}${fThousandToman(row.price)} هزار تومان`
                           : "—"}
                       </td>
                       <td title={row.observedAt || ""}>
@@ -2072,7 +2139,7 @@ export default function CoffeeApp() {
                             <b className="neutral">دان سبز</b>
                           )}
                           {row.price > 0 && !row.unitUnconfirmed && (
-                            <b className="neutral">{row.unit}</b>
+                            <b className="neutral">هزار تومان/کیلو</b>
                           )}
                           {row.outlier && (
                             <b className="bad">
@@ -2104,7 +2171,7 @@ export default function CoffeeApp() {
                   <tr>
                     <th>تاریخ</th>
                     <th>محصول</th>
-                    <th>قیمت هر کیلو</th>
+                    <th>قیمت هر کیلو (هزار تومان)</th>
                     <th>روش ثبت</th>
                   </tr>
                 </thead>
@@ -2120,7 +2187,9 @@ export default function CoffeeApp() {
                           )?.name ||
                           "—"}
                       </td>
-                      <td>{ft(Number(row.priceToman ?? row.price))} تومان</td>
+                      <td>
+                        {fThousandToman(Number(row.priceToman ?? row.price))} هزار تومان
+                      </td>
                       <td>{row.source === "online" ? "آنلاین" : "دستی"}</td>
                     </tr>
                   ))}
@@ -2193,8 +2262,8 @@ export default function CoffeeApp() {
               />
             </label>
             <label>
-              قیمت هر کیلو (تومان)
-              <input readOnly value={f(pricePerKg)} />
+              قیمت هر کیلو (هزار تومان)
+              <input readOnly value={fThousandToman(pricePerKg)} />
             </label>
             <label>
               مبلغ کل (میلیون تومان)
@@ -2493,7 +2562,7 @@ function PriceCard({ product, stock, comparison }: R) {
     <article className={`price-card ${stock.status}`}>
       <div className="price-card-title">
         <h3>{product.name}</h3>
-        <strong>{ft(Number(product.price))} تومان</strong>
+        <strong>{fThousandToman(Number(product.price))} هزار تومان</strong>
       </div>
       <div className="stock-line">
         <span>موجودی {f(stock.currentKg)} کیلو</span>
@@ -2507,7 +2576,7 @@ function PriceCard({ product, stock, comparison }: R) {
       {inventoryMessage && <p className="stock-warning">{inventoryMessage}</p>}
       <div className="price-comparisons">
         <span>
-          مبنای روز قبل: {comparison.previous ? `${ft(comparison.previous.priceToman)} تومان` : "سابقه کافی نیست"}
+          مبنای روز قبل: {comparison.previous ? `${fThousandToman(comparison.previous.priceToman)} هزار تومان` : "سابقه کافی نیست"}
           {comparison.previous && (
             <b className={deltaClass(comparison.previousDeltaPercent)}>
               {deltaLabel(comparison.previousDeltaPercent)}
@@ -2515,7 +2584,7 @@ function PriceCard({ product, stock, comparison }: R) {
           )}
         </span>
         <span>
-          مبنای ۷ روزه: {comparison.weekAgo ? `${ft(comparison.weekAgo.priceToman)} تومان` : "سابقه کافی نیست"}
+          مبنای ۷ روزه: {comparison.weekAgo ? `${fThousandToman(comparison.weekAgo.priceToman)} هزار تومان` : "سابقه کافی نیست"}
           {comparison.weekAgo && (
             <b className={deltaClass(comparison.weekDeltaPercent)}>
               {deltaLabel(comparison.weekDeltaPercent)}
