@@ -19,6 +19,7 @@ import {
 import {
   buildCustomerLedger,
   calculatePartnerBalances,
+  calculatePartnerSettlement,
   EXPENSE_CATEGORIES,
   normalizeExpenseCategory,
   summarizeExpenses,
@@ -125,6 +126,7 @@ const defaults: R = {
   receipts: [],
   checks: [],
   expenses: [],
+  partnerSettlements: [],
   priceHistory: [],
   supplierSources: [],
   supplierQuotes: [],
@@ -208,6 +210,7 @@ const migrate = (x: R) => {
     priceHistory,
     supplierSources: Array.isArray(x.supplierSources) ? x.supplierSources : [],
     supplierQuotes: sanitizeSupplierQuotes(x.supplierQuotes),
+    partnerSettlements: Array.isArray(x.partnerSettlements) ? x.partnerSettlements : [],
     settings: {
       ...defaults.settings,
       ...x.settings,
@@ -263,6 +266,7 @@ const nav = [
   "دریافت‌ها",
   "چک‌ها",
   "هزینه‌ها",
+  "برداشت شرکا",
   "گزارش‌ها",
   "تنظیمات و بکاپ",
 ];
@@ -317,6 +321,12 @@ export default function CoffeeApp() {
       key: string;
       direction: "asc" | "desc";
     }>({ key: "name", direction: "asc" });
+  const [settlementForm, setSettlementForm] = useState<R>(() => ({
+      paymentDate: localIsoDate(),
+      amount: "",
+      note: "",
+    })),
+    [settlementEditingId, setSettlementEditingId] = useState<string | null>(null);
   const desktopRevisionRef = useRef(0),
     cloudRevisionRef = useRef(0),
     applyingCloudStateRef = useRef(false),
@@ -687,6 +697,9 @@ export default function CoffeeApp() {
       from: expenseSummary.bounds.month.from,
       to: expenseSummary.bounds.month.to,
     }),
+    partnerSettlement = calculatePartnerSettlement(data, {
+      asOf: currentAccountingDate,
+    }),
     selectedInvoiceLedger = selectedInvoice
       ? customerLedger.invoices.find(
           (invoice: R) => String(invoice.saleId) === String(selectedInvoice.id),
@@ -817,6 +830,45 @@ export default function CoffeeApp() {
           ))}
         </select>
       </label>
+    ),
+    productSelect = (field: string, mode: "name" | "id" = "name") => (
+      <div className="product-field">
+        <label>
+          محصول
+          <select
+            required
+            disabled={data.products.length === 0}
+            value={form[field] ?? ""}
+            onChange={(event) =>
+              setForm((current: R) => ({ ...current, [field]: event.target.value }))
+            }
+          >
+            <option value="" disabled>
+              {data.products.length ? "انتخاب محصول" : "هنوز محصولی تعریف نشده"}
+            </option>
+            {data.products.map((product: R) => (
+              <option
+                key={product.id ?? product.name}
+                value={mode === "id" ? String(product.id) : product.name}
+              >
+                {product.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        {data.products.length === 0 && (
+          <button
+            type="button"
+            className="product-create-shortcut"
+            onClick={() => {
+              resetForm();
+              setPage("محصولات و فرمول‌ها");
+            }}
+          >
+            ابتدا محصول را تعریف کنید
+          </button>
+        )}
+      </div>
     );
   if (!authReady)
     return <div className="cloud-loading">در حال بررسی ورود امن…</div>;
@@ -987,9 +1039,20 @@ export default function CoffeeApp() {
             <KpiCard label="خرج نقدی ماه (با خرید دان)" value={`${fm(expenseSummary.month.totalCashOutflow)} م.ت`} />
             <KpiCard label="مطالبات بدون پوشش چک" value={`${fm(customerLedger.totals.uncoveredReceivables)} م.ت`} tone="warning" />
           </div>
+          {partnerSettlement.amountDue > 0 && (
+            <button
+              type="button"
+              className={`partner-reminder ${partnerSettlement.remaining > 0 ? "pending" : "paid"}`}
+              onClick={() => { resetForm(); setPage("برداشت شرکا"); }}
+            >
+              <span>تسویه سهم شریک بابت {partnerSettlement.periodLabel}</span>
+              <b>{partnerSettlement.remaining > 0 ? `${fm(partnerSettlement.remaining)} میلیون تومان باقی‌مانده` : "تسویه کامل شده"}</b>
+            </button>
+          )}
           <div className="dashboard-actions" aria-label="دسترسی سریع">
             <button type="button" onClick={() => { resetForm(); setPage("مطالبات و بدهکاران"); }}>پیگیری بدهکاران</button>
-            <button type="button" onClick={() => { resetForm(); setPage("هزینه‌ها"); }}>ثبت هزینه / برداشت</button>
+            <button type="button" onClick={() => { resetForm(); setPage("هزینه‌ها"); }}>ثبت هزینه مشترک</button>
+            <button type="button" onClick={() => { resetForm(); setPage("برداشت شرکا"); }}>برداشت کاوه / توحید</button>
             <button type="button" onClick={() => { resetForm(); setPage("خرید دان سبز"); }}>ثبت خرید دان سبز</button>
           </div>
           {stockAlertRows.length > 0 && (
@@ -1594,8 +1657,6 @@ export default function CoffeeApp() {
       );
     if (page === "هزینه‌ها") {
       const categories: R = {
-          [EXPENSE_CATEGORIES.WITHDRAWAL_KAVEH]: "برداشت کاوه",
-          [EXPENSE_CATEGORIES.WITHDRAWAL_TOHID]: "برداشت توحید",
           [EXPENSE_CATEGORIES.WORKSHOP]: "هزینه‌های کارگاه",
           [EXPENSE_CATEGORIES.REPAIRS]: "تعمیرات",
           [EXPENSE_CATEGORIES.HOME_PURCHASE]: "خریدهای منزل",
@@ -1605,9 +1666,9 @@ export default function CoffeeApp() {
         },
         categoryOf = (expense: R) =>
           expense.category ? normalizeExpenseCategory(expense.category) : EXPENSE_CATEGORIES.OTHER_BUSINESS,
-        dayTotal = expenseSummary.day.totalCashOutflow,
-        weekTotal = expenseSummary.week.totalCashOutflow,
-        monthTotal = expenseSummary.month.totalCashOutflow,
+        dayTotal = expenseSummary.day.businessExpenses + expenseSummary.day.inventoryPurchases,
+        weekTotal = expenseSummary.week.businessExpenses + expenseSummary.week.inventoryPurchases,
+        monthTotal = expenseSummary.month.businessExpenses + expenseSummary.month.inventoryPurchases,
         categoryTotals = Object.entries(categories).map(([key, label]) => ({
           key,
           label,
@@ -1636,9 +1697,8 @@ export default function CoffeeApp() {
             </Card>
             <Card title="قاعده اثر بر سود">
               <ul className="accounting-rules">
-                <li>کارگاه و تعمیرات از سود عملیاتی کم می‌شوند.</li>
-                <li>برداشت کاوه/توحید فقط از سهم همان شخص کم می‌شود.</li>
-                <li>خرید منزل باید صاحب برداشت داشته باشد.</li>
+                <li>کارگاه، تعمیرات، خرید منزل و سایر هزینه‌های کاری مشترک‌اند و از سود کسب‌وکار کم می‌شوند.</li>
+                <li>برداشت شخصی کاوه و توحید در صفحه «برداشت شرکا» ثبت می‌شود و هزینه مشترک نیست.</li>
                 <li>خرید دان سبز فقط در بخش «خرید دان سبز» ثبت می‌شود تا دوباره هزینه نشود.</li>
               </ul>
               <button type="button" onClick={() => { resetForm(); setPage("خرید دان سبز"); }}>
@@ -1647,8 +1707,8 @@ export default function CoffeeApp() {
             </Card>
           </div>
           <Crud
-            title="ثبت مخارج و برداشت‌ها"
-            note="مبالغ این بخش بر حسب میلیون تومان‌اند. دسته‌بندی روی سود و سهم شرکا اثر مستقیم دارد."
+            title="ثبت هزینه‌های مشترک کسب‌وکار"
+            note="مبالغ این بخش بر حسب میلیون تومان‌اند و از سود مشترک کسب‌وکار کم می‌شوند. برداشت شخصی فقط در صفحه «برداشت شرکا» ثبت می‌شود."
             editing={editing?.collection === "expenses"}
             cancel={resetForm}
             fields={
@@ -1671,29 +1731,14 @@ export default function CoffeeApp() {
                     ))}
                   </select>
                 </label>
-                {selectedCategory === EXPENSE_CATEGORIES.HOME_PURCHASE &&
-                  <label>
-                    از سهم چه کسی کم شود؟
-                    <select
-                      required
-                      value={form.owner || ""}
-                      onChange={(event) => setForm({ ...form, owner: event.target.value })}
-                    >
-                      <option value="" disabled>انتخاب صاحب برداشت</option>
-                      <option>کاوه</option>
-                      <option>توحید</option>
-                    </select>
-                  </label>}
               </>
             }
             save={() => {
               const amount = Number(form.amount),
                 title = String(form.title || "").trim(),
-                owner = selectedCategory === EXPENSE_CATEGORIES.HOME_PURCHASE ? form.owner || "" : "";
+                owner = "";
               if (!isIsoDate(form.date) || !title || !Number.isFinite(amount) || amount <= 0)
                 return setMsg("تاریخ معتبر، شرح و مبلغ مثبت الزامی است");
-              if (selectedCategory === EXPENSE_CATEGORIES.HOME_PURCHASE && !owner)
-                return setMsg("برای خرید منزل باید مشخص کنید از سهم کاوه یا توحید کم شود");
               add("expenses", {
                 date: form.date,
                 title,
@@ -1703,21 +1748,150 @@ export default function CoffeeApp() {
               });
             }}
             heads={["تاریخ", "شرح", "دسته‌بندی", "اثر حسابداری", "مبلغ", "عملیات"]}
-            rows={data.expenses.map((x: R) => {
+            rows={data.expenses.filter((x: R) => {
+              const category = categoryOf(x);
+              return category !== EXPENSE_CATEGORIES.WITHDRAWAL_KAVEH && category !== EXPENSE_CATEGORIES.WITHDRAWAL_TOHID;
+            }).map((x: R) => {
               const category = categoryOf(x),
                 owner = x.owner || (category === EXPENSE_CATEGORIES.WITHDRAWAL_KAVEH ? "کاوه" : category === EXPENSE_CATEGORIES.WITHDRAWAL_TOHID ? "توحید" : "");
               return [
                 toFaDate(x.date),
                 x.title,
                 categories[category] || "هزینه‌های کارگاه",
-                [EXPENSE_CATEGORIES.WORKSHOP, EXPENSE_CATEGORIES.REPAIRS, EXPENSE_CATEGORIES.SHIPPING, EXPENSE_CATEGORIES.OTHER_BUSINESS].includes(category)
+                category !== EXPENSE_CATEGORIES.GREEN_BEAN_PURCHASE
                   ? "کاهش سود عملیاتی"
-                  : `کاهش سهم ${owner || "نیازمند تعیین صاحب"}`,
+                  : "خرید موجودی؛ خارج از هزینه عملیاتی",
                 `${fm(x.amount)} میلیون تومان`,
                 rowActions("expenses", x, { ...x, category, owner }),
               ];
             })}
           />
+        </>
+      );
+    }
+    if (page === "برداشت شرکا") {
+      const personalRows = data.expenses
+          .filter((row: R) => {
+            const category = normalizeExpenseCategory(row.category);
+            return category === EXPENSE_CATEGORIES.WITHDRAWAL_KAVEH || category === EXPENSE_CATEGORIES.WITHDRAWAL_TOHID;
+          })
+          .sort((a: R, b: R) => String(b.date || "").localeCompare(String(a.date || ""))),
+        selectedOwner = form.owner || "kaveh",
+        selectedWithdrawalCategory = selectedOwner === "tohid"
+          ? EXPENSE_CATEGORIES.WITHDRAWAL_TOHID
+          : EXPENSE_CATEGORIES.WITHDRAWAL_KAVEH,
+        resetSettlementForm = () => {
+          setSettlementEditingId(null);
+          setSettlementForm({ paymentDate: localIsoDate(), amount: "", note: "" });
+        },
+        saveSettlement = () => {
+          const amount = Number(settlementForm.amount || partnerSettlement.remaining),
+            note = String(settlementForm.note || "").trim(),
+            paymentDate = settlementForm.paymentDate || localIsoDate(),
+            previous = settlementEditingId
+              ? (data.partnerSettlements || []).find((row: R) => String(row.id) === settlementEditingId)
+              : null;
+          if (!isIsoDate(paymentDate) || !(amount > 0) || !note)
+            return setMsg("تاریخ پرداخت، مبلغ مثبت و توضیح تسویه الزامی است");
+          const record = {
+            id: previous?.id || globalThis.crypto?.randomUUID?.() || `${Date.now()}-partner-settlement`,
+            periodKey: previous?.periodKey || partnerSettlement.periodKey,
+            periodLabel: previous?.periodLabel || partnerSettlement.periodLabel,
+            dueDate: previous?.dueDate || partnerSettlement.dueDate,
+            paymentDate,
+            amount,
+            rate: previous?.rate ?? partnerSettlement.rate,
+            profitBase: previous?.profitBase ?? partnerSettlement.netProfit,
+            note,
+          };
+          setData((current: R) => ({
+            ...current,
+            partnerSettlements: settlementEditingId
+              ? (current.partnerSettlements || []).map((row: R) => String(row.id) === settlementEditingId ? record : row)
+              : [...(current.partnerSettlements || []), record],
+          }));
+          resetSettlementForm();
+          setMsg(settlementEditingId ? "پرداخت شریک اصلاح شد" : "پرداخت شریک ثبت شد");
+        };
+      return (
+        <>
+          <div className="expense-kpis">
+            <KpiCard label="برداشت این ماه کاوه" value={`${fm(expenseSummary.month.kavehDeductions)} میلیون تومان`} />
+            <KpiCard label="برداشت این ماه توحید" value={`${fm(expenseSummary.month.tohidDeductions)} میلیون تومان`} />
+            <KpiCard
+              label={`مانده تسویه شریک برای ${partnerSettlement.periodLabel}`}
+              value={`${fm(partnerSettlement.remaining)} میلیون تومان`}
+              tone={partnerSettlement.remaining > 0 ? "warning" : "success"}
+            />
+          </div>
+
+          <div className={`partner-settlement-card ${partnerSettlement.remaining > 0 ? "pending" : "settled"}`}>
+            <div>
+              <span className="section-kicker">یادآوری اول ماه</span>
+              <h2>تسویه {fm(partnerSettlement.rate)}٪ سود خالص {partnerSettlement.periodLabel}</h2>
+              <p>
+                سود خالص: <b>{fm(partnerSettlement.netProfit)} م.ت</b> · مبلغ تعهد: <b>{fm(partnerSettlement.amountDue)} م.ت</b> · پرداخت‌شده: <b>{fm(partnerSettlement.amountPaid)} م.ت</b>
+              </p>
+              <small>موعد محاسباتی: {toFaDate(partnerSettlement.dueDate)}. برداشت‌های شخصی در سود خالص این محاسبه وارد نمی‌شوند.</small>
+            </div>
+            <strong>{partnerSettlement.amountDue <= 0 ? "برای ماه قبل پرداختی ندارید" : partnerSettlement.remaining > 0 ? `${fm(partnerSettlement.remaining)} م.ت باقی‌مانده` : "تسویه کامل"}</strong>
+          </div>
+
+          <div className="grid2 partner-ledger-grid">
+            <Card title="ثبت برداشت شخصی">
+              <p className="hint">فقط پولی که کاوه یا توحید برای مصرف شخصی برمی‌دارد اینجا ثبت شود؛ این مبلغ از سهم همان شخص کم می‌شود.</p>
+              <form className="standalone-form" onSubmit={(event) => {
+                event.preventDefault();
+                const amount = Number(form.amount), title = String(form.title || "").trim();
+                if (!isIsoDate(form.date) || !(amount > 0) || !title)
+                  return setMsg("تاریخ، مبلغ مثبت و بابت برداشت الزامی است");
+                add("expenses", {
+                  date: form.date,
+                  amount,
+                  title,
+                  category: selectedWithdrawalCategory,
+                  owner: selectedOwner,
+                  installmentRef: String(form.installmentRef || "").trim(),
+                  note: String(form.note || "").trim(),
+                });
+              }}>
+                {inp("date", "تاریخ", "date")}
+                <label>شخص<select value={selectedOwner} onChange={(event) => setForm({ ...form, owner: event.target.value })}><option value="kaveh">کاوه</option><option value="tohid">توحید</option></select></label>
+                {inp("amount", "مبلغ برداشت", "money-million")}
+                {inp("title", "بابت برداشت")}
+                {inp("installmentRef", "قسط / مرجع پیگیری (اختیاری)")}
+                <label className="full-field">توضیحات تکمیلی<textarea value={form.note || ""} onChange={(event) => setForm({ ...form, note: event.target.value })} placeholder="مثلاً قسط سوم وام خودرو، سررسید مرداد" /></label>
+                <div className="form-actions"><button>{editing?.collection === "expenses" ? "ثبت تغییرات" : "ثبت برداشت"}</button>{editing?.collection === "expenses" && <button type="button" className="secondary" onClick={resetForm}>انصراف</button>}</div>
+              </form>
+            </Card>
+
+            <Card title="ثبت پرداخت سهم ۵٪ شریک">
+              <p className="hint">مبلغ پیشنهادی برابر مانده تعهد ماه قبل است. پرداخت ناقص هم قابل ثبت و پیگیری است.</p>
+              <form className="standalone-form" onSubmit={(event) => { event.preventDefault(); saveSettlement(); }}>
+                <JalaliDateInput label="تاریخ پرداخت" value={settlementForm.paymentDate || localIsoDate()} onChange={(value) => setSettlementForm({ ...settlementForm, paymentDate: value })} />
+                <MoneyInput label="مبلغ پرداخت" value={settlementForm.amount === "" ? partnerSettlement.remaining : settlementForm.amount} onValueChange={(value) => setSettlementForm({ ...settlementForm, amount: value })} unit="میلیون تومان" example="۱۲٫۵" />
+                <label className="full-field">توضیح پرداخت<textarea required value={settlementForm.note || ""} onChange={(event) => setSettlementForm({ ...settlementForm, note: event.target.value })} placeholder={`مثلاً تسویه سهم شریک بابت ${partnerSettlement.periodLabel}`} /></label>
+                <div className="form-actions"><button disabled={!settlementEditingId && partnerSettlement.remaining <= 0}>{settlementEditingId ? "ثبت تغییرات" : "ثبت پرداخت"}</button>{settlementEditingId && <button type="button" className="secondary" onClick={resetSettlementForm}>انصراف</button>}</div>
+              </form>
+            </Card>
+          </div>
+
+          <div className="card table">
+            <div className="table-heading"><h2>دفتر برداشت‌های شخصی</h2><p>هر برداشت با بابت، شماره قسط و توضیح قابل اصلاح یا حذف است.</p></div>
+            <div className="scroll"><table><thead><tr><th>تاریخ</th><th>شخص</th><th>بابت</th><th>قسط / مرجع</th><th>توضیحات</th><th>مبلغ</th><th>عملیات</th></tr></thead><tbody>
+              {personalRows.length ? personalRows.map((row: R) => {
+                const owner = normalizeExpenseCategory(row.category) === EXPENSE_CATEGORIES.WITHDRAWAL_TOHID ? "tohid" : "kaveh";
+                return <tr key={row.id}><td>{toFaDate(row.date)}</td><td>{owner === "tohid" ? "توحید" : "کاوه"}</td><td>{row.title}</td><td>{row.installmentRef || "—"}</td><td>{row.note || "—"}</td><td>{fm(row.amount)} م.ت</td><td>{rowActions("expenses", row, { ...row, owner })}</td></tr>;
+              }) : <tr><td className="empty-row" colSpan={7}>هنوز برداشت شخصی ثبت نشده است.</td></tr>}
+            </tbody></table></div>
+          </div>
+
+          <div className="card table">
+            <div className="table-heading"><h2>سوابق پرداخت سهم شریک</h2><p>این پرداخت‌ها هزینه عملیاتی نیستند؛ تسویه سهم سود ماه قبل‌اند.</p></div>
+            <div className="scroll"><table><thead><tr><th>ماه سود</th><th>تاریخ پرداخت</th><th>نرخ</th><th>مبنای سود</th><th>مبلغ</th><th>توضیح</th><th>عملیات</th></tr></thead><tbody>
+              {(data.partnerSettlements || []).length ? [...data.partnerSettlements].sort((a: R, b: R) => String(b.paymentDate || "").localeCompare(String(a.paymentDate || ""))).map((row: R) => <tr key={row.id}><td>{row.periodLabel || row.periodKey}</td><td>{toFaDate(row.paymentDate)}</td><td>{fm(row.rate)}٪</td><td>{fm(row.profitBase)} م.ت</td><td>{fm(row.amount)} م.ت</td><td>{row.note}</td><td><div className="row-actions"><button type="button" className="link" onClick={() => { setSettlementEditingId(String(row.id)); setSettlementForm({ ...row }); window.scrollTo({ top: 0, behavior: "smooth" }); }}>ویرایش</button><button type="button" className="link danger" onClick={() => { if (!confirm("این پرداخت شریک حذف شود؟ مانده تسویه دوباره محاسبه می‌شود.")) return; setData((current: R) => ({ ...current, partnerSettlements: (current.partnerSettlements || []).filter((item: R) => String(item.id) !== String(row.id)) })); if (settlementEditingId === String(row.id)) resetSettlementForm(); setMsg("پرداخت شریک حذف شد"); }}>حذف</button></div></td></tr>) : <tr><td className="empty-row" colSpan={7}>هنوز پرداختی برای سهم شریک ثبت نشده است.</td></tr>}
+            </tbody></table></div>
+          </div>
         </>
       );
     }
@@ -1784,7 +1958,7 @@ export default function CoffeeApp() {
         ? data.products.find((row: R) => row.name === editingMix.product)
         : null,
       editingFormula = editingMix?.formulaSnapshot || editingProduct?.formula || [],
-      product = form.product || data.products[0]?.name,
+      product = form.product || "",
       kg = +form.kg || 0,
       p = data.products.find((x: R) => x.name === product),
       finishedIntegrity = !editingMix ||
@@ -1817,11 +1991,7 @@ export default function CoffeeApp() {
         fields={
           <>
             {inp("date", "تاریخ", "date")}
-            {sel(
-              "product",
-              "محصول",
-              data.products.map((x: R) => x.name),
-            )}
+            {productSelect("product")}
             {inp("kg", "وزن تولید", "number")}
           </>
         }
@@ -2070,9 +2240,7 @@ export default function CoffeeApp() {
     );
   }
   function PricesAndSuppliers() {
-    const selectedProductId = String(
-        form.priceProductId ?? data.products[0]?.id ?? "",
-      ),
+    const selectedProductId = String(form.priceProductId ?? ""),
       selectedProduct = data.products.find(
         (product: R) => String(product.id) === selectedProductId,
       ),
@@ -2313,34 +2481,42 @@ export default function CoffeeApp() {
                 setForm((current: R) => ({ ...current, priceDate: value }))
               }
             />
-            <label>
-              محصول
-              <select
-                value={selectedProductId}
-                onChange={(event) => {
-                  const id = event.target.value,
-                    product = data.products.find(
-                      (item: R) => String(item.id) === id,
-                    );
-                  setForm((current: R) => ({
-                    ...current,
-                    priceProductId: id,
-                    priceValue: product?.price
-                      ? String(product.price / 1000)
-                      : "",
-                    stockTargetKg: product?.stockTargetKg
-                      ? String(product.stockTargetKg)
-                      : "",
-                  }));
-                }}
-              >
-                {data.products.map((product: R) => (
-                  <option key={product.id ?? product.name} value={String(product.id)}>
-                    {product.name}
+            <div className="product-field">
+              <label>
+                محصول
+                <select
+                  required
+                  disabled={data.products.length === 0}
+                  value={selectedProductId}
+                  onChange={(event) => {
+                    const id = event.target.value,
+                      product = data.products.find(
+                        (item: R) => String(item.id) === id,
+                      );
+                    setForm((current: R) => ({
+                      ...current,
+                      priceProductId: id,
+                      priceValue: product?.price ? String(product.price / 1000) : "",
+                      stockTargetKg: product?.stockTargetKg ? String(product.stockTargetKg) : "",
+                    }));
+                  }}
+                >
+                  <option value="" disabled>
+                    {data.products.length ? "انتخاب محصول" : "هنوز محصولی تعریف نشده"}
                   </option>
-                ))}
-              </select>
-            </label>
+                  {data.products.map((product: R) => (
+                    <option key={product.id ?? product.name} value={String(product.id)}>
+                      {product.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {data.products.length === 0 && (
+                <button type="button" className="product-create-shortcut" onClick={() => { resetForm(); setPage("محصولات و فرمول‌ها"); }}>
+                  ابتدا محصول را تعریف کنید
+                </button>
+              )}
+            </div>
             <MoneyInput
               label="قیمت فروش هر کیلو"
               value={priceValue === "" ? null : Number(priceValue)}
@@ -2613,7 +2789,7 @@ export default function CoffeeApp() {
         editing?.collection === "sales"
           ? data.sales.find((sale: R) => String(sale.id) === editing.id)
           : null,
-      product = form.product || data.products[0]?.name,
+      product = form.product || "",
       customerName = form.customer || data.customers[0]?.name,
       customer = data.customers.find((x: R) => x.name === customerName),
       address = form.address || customer?.addresses?.[0] || "",
@@ -2655,11 +2831,7 @@ export default function CoffeeApp() {
               value={dueDate}
               onChange={(value) => setForm({ ...form, dueDate: value })}
             />
-            {sel(
-              "product",
-              "محصول",
-              data.products.map((x: R) => x.name),
-            )}
+            {productSelect("product")}
             {sel(
               "customer",
               "مشتری",

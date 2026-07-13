@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import {
   buildCustomerLedger,
   calculatePartnerBalances,
+  calculatePartnerSettlement,
   EXPENSE_CATEGORIES,
   getExpenseEffect,
   summarizeExpenses,
+  previousJalaaliMonthBounds,
 } from "../app/lib/accounting.mjs";
 
 const close = (actual, expected) =>
@@ -102,7 +104,7 @@ test("reports invoice aging from dueDate and leaves legacy invoices in no-due-da
   close(ledger.totals.overdueReceivables, 30);
 });
 
-test("classifies business costs, owner draws, home purchases and inventory correctly", () => {
+test("classifies all shared costs, owner draws and inventory correctly", () => {
   const linked = new Set(["p1"]);
   close(
     getExpenseEffect({ amount: 5, category: EXPENSE_CATEGORIES.WORKSHOP }).businessExpense,
@@ -112,10 +114,9 @@ test("classifies business costs, owner draws, home purchases and inventory corre
     getExpenseEffect({ amount: 4, category: EXPENSE_CATEGORIES.WITHDRAWAL_KAVEH }).owner,
     "kaveh",
   );
-  close(
-    getExpenseEffect({ amount: 6, category: EXPENSE_CATEGORIES.HOME_PURCHASE, beneficiary: "توحید" }).ownerDeduction,
-    6,
-  );
+  const home = getExpenseEffect({ amount: 6, category: EXPENSE_CATEGORIES.HOME_PURCHASE });
+  close(home.businessExpense, 6);
+  close(home.ownerDeduction, 0);
   const inventory = getExpenseEffect(
     { amount: 20, category: EXPENSE_CATEGORIES.GREEN_BEAN_PURCHASE, purchaseId: "p1" },
     { linkedPurchaseIds: linked },
@@ -163,12 +164,36 @@ test("partner balances deduct business costs before split and personal draws aft
     settings: { partner: 0, split: 50 },
   });
 
-  close(balances.businessExpenses, 17);
-  close(balances.businessProfit, 43);
-  close(balances.kavehEarned, 21.5);
-  close(balances.tohidEarned, 21.5);
-  close(balances.kavehDeductions, 10);
+  close(balances.businessExpenses, 23);
+  close(balances.businessProfit, 37);
+  close(balances.kavehEarned, 18.5);
+  close(balances.tohidEarned, 18.5);
+  close(balances.kavehDeductions, 4);
   close(balances.tohidDeductions, 3);
-  close(balances.kavehBalance, 11.5);
-  close(balances.tohidBalance, 18.5);
+  close(balances.kavehBalance, 14.5);
+  close(balances.tohidBalance, 15.5);
+});
+
+test("calculates the prior Solar-Hijri month and tracks partial 5 percent settlement", () => {
+  const bounds = previousJalaaliMonthBounds("2026-07-13");
+  assert.equal(bounds.periodKey, "1405-03");
+  assert.equal(bounds.from, "2026-05-22");
+  assert.equal(bounds.to, "2026-06-21");
+  assert.equal(bounds.dueDate, "2026-06-22");
+
+  const settlement = calculatePartnerSettlement({
+    sales: [{ id: 1, date: "2026-06-01", total: 100, cogsTotal: 40 }],
+    expenses: [{ date: "2026-06-02", amount: 10, category: "workshop" }],
+    purchases: [],
+    partnerSettlements: [
+      { periodKey: "1405-03", paymentDate: "2026-06-22", amount: 1, note: "علی‌الحساب" },
+    ],
+    settings: { partner: 5, split: 50 },
+  }, { asOf: "2026-07-13" });
+
+  close(settlement.netProfit, 50);
+  close(settlement.amountDue, 2.5);
+  close(settlement.amountPaid, 1);
+  close(settlement.remaining, 1.5);
+  assert.equal(settlement.status, "partial");
 });

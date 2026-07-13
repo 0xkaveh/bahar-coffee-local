@@ -364,8 +364,7 @@ export function getExpenseEffect(expense, { linkedPurchaseIds = new Set() } = {}
 
   if (
     category === EXPENSE_CATEGORIES.WITHDRAWAL_KAVEH ||
-    category === EXPENSE_CATEGORIES.WITHDRAWAL_TOHID ||
-    category === EXPENSE_CATEGORIES.HOME_PURCHASE
+    category === EXPENSE_CATEGORIES.WITHDRAWAL_TOHID
   )
     return {
       category,
@@ -399,6 +398,57 @@ export function getExpenseEffect(expense, { linkedPurchaseIds = new Set() } = {}
     unassignedPersonal: 0,
     inventoryPurchase: 0,
     duplicateInventoryEntry: false,
+  };
+}
+
+const jalaaliMonthNames = [
+  "فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+  "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند",
+];
+
+/** Returns the complete previous Solar-Hijri month and the first day of the current month. */
+export function previousJalaaliMonthBounds(asOf) {
+  const date = validDate(asOf) ? asOf : new Date().toISOString().slice(0, 10),
+    [year, month, day] = date.split("-").map(Number),
+    currentJalaali = toJalaali(year, month, day),
+    previousYear = currentJalaali.jm === 1 ? currentJalaali.jy - 1 : currentJalaali.jy,
+    previousMonth = currentJalaali.jm === 1 ? 12 : currentJalaali.jm - 1,
+    previousStartGregorian = toGregorian(previousYear, previousMonth, 1),
+    currentStartGregorian = toGregorian(currentJalaali.jy, currentJalaali.jm, 1),
+    currentStart = `${currentStartGregorian.gy}-${String(currentStartGregorian.gm).padStart(2, "0")}-${String(currentStartGregorian.gd).padStart(2, "0")}`,
+    previousEndDate = new Date(`${currentStart}T00:00:00Z`);
+  previousEndDate.setUTCDate(previousEndDate.getUTCDate() - 1);
+  return {
+    asOf: date,
+    from: `${previousStartGregorian.gy}-${String(previousStartGregorian.gm).padStart(2, "0")}-${String(previousStartGregorian.gd).padStart(2, "0")}`,
+    to: previousEndDate.toISOString().slice(0, 10),
+    dueDate: currentStart,
+    periodKey: `${previousYear}-${String(previousMonth).padStart(2, "0")}`,
+    periodLabel: `${jalaaliMonthNames[previousMonth - 1]} ${previousYear}`,
+  };
+}
+
+/** Computes the 5% (or configured rate) prior-month partner obligation and payments. */
+export function calculatePartnerSettlement(data, { asOf } = {}) {
+  const bounds = previousJalaaliMonthBounds(asOf),
+    balances = calculatePartnerBalances(data, { from: bounds.from, to: bounds.to }),
+    rate = Math.min(Math.max(n(data?.settings?.partner), 0), 100),
+    amountDue = Math.max(balances.businessProfit, 0) * rate / 100,
+    payments = (data?.partnerSettlements || [])
+      .filter((row) => row.periodKey === bounds.periodKey)
+      .filter((row) => !validDate(row.paymentDate) || row.paymentDate <= bounds.asOf),
+    amountPaid = payments.reduce((sum, row) => sum + Math.max(amountMillion(row), 0), 0),
+    remaining = Math.max(amountDue - amountPaid, 0);
+  return {
+    ...bounds,
+    rate,
+    netProfit: balances.businessProfit,
+    amountDue,
+    amountPaid,
+    remaining,
+    overpaid: Math.max(amountPaid - amountDue, 0),
+    payments,
+    status: amountDue <= 1e-9 ? "not_due" : remaining <= 1e-9 ? "paid" : amountPaid > 0 ? "partial" : "pending",
   };
 }
 
