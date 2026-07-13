@@ -1,6 +1,6 @@
 {
   "name": "bahar-coffee-local",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "حسابداری و انبارداری محلی کارگاه قهوه بحار",
   "author": "Bahar Coffee",
   "private": true,
@@ -22,6 +22,7 @@
   },
   "dependencies": {
     "@fontsource/vazirmatn": "^5.2.8",
+    "@supabase/supabase-js": "2.110.3",
     "drizzle-orm": "0.45.2",
     "jalaali-js": "^2.0.0",
     "next": "16.2.6",
@@ -54,12 +55,43 @@
   "build": {
     "appId": "com.baharcoffee.local",
     "productName": "Bahar Coffee",
-    "directories": { "output": "release" },
-    "files": ["desktop-dist/**/*", "desktop/main.mjs", "desktop/preload.cjs", "desktop/db.mjs", "desktop/price-monitor.mjs", "desktop/operation-queue.mjs", "package.json"],
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "desktop-dist/**/*",
+      "desktop/main.mjs",
+      "desktop/preload.cjs",
+      "desktop/db.mjs",
+      "desktop/price-monitor.mjs",
+      "desktop/operation-queue.mjs",
+      "package.json"
+    ],
     "asar": true,
-    "win": { "target": [{"target":"nsis","arch":["x64"]},{"target":"portable","arch":["x64"]}] },
-    "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true, "artifactName": "Bahar-Coffee-Setup-${version}-${arch}.${ext}" },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "Bahar-Coffee-Setup-${version}-${arch}.${ext}"
+    },
     "artifactName": "Bahar-Coffee-${version}-${arch}.${ext}",
-    "portable": { "artifactName": "Bahar-Coffee-Portable-${version}-${arch}.${ext}" }
+    "portable": {
+      "artifactName": "Bahar-Coffee-Portable-${version}-${arch}.${ext}"
+    }
   }
 }

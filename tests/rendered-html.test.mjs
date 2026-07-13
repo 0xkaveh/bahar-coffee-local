@@ -64,6 +64,10 @@ test("keeps desktop persistence sandboxed and private data out of source", async
   assert.match(coffeeApp, /restoreInProgressRef\.current/);
   assert.match(coffeeApp, /await desktopSaveQueueRef\.current\.catch/);
   assert.match(coffeeApp, /تاریخ قیمت نمی‌تواند آینده باشد/);
+  assert.match(coffeeApp, /aria-sort=/);
+  assert.match(coffeeApp, /sortSupplierRows/);
+  assert.match(coffeeApp, /signInWithPassword/);
+  assert.match(coffeeApp, /bahar_workspaces/);
   assert.match(priceMonitor, /MAX_BYTES\s*=\s*2\s*\*\s*1024\s*\*\s*1024/);
   assert.match(priceMonitor, /URL_NOT_ALLOWED/);
   assert.match(priceMonitor, /redirect:\s*"manual"/);

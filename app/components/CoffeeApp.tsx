@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Analytics, { estimateCogsPerKg } from "./Analytics";
 import JalaliDateInput, { toFaDate } from "./JalaliDateInput";
 import { toGregorian, toJalaali } from "jalaali-js";
+import { BAHAR_WORKSPACE_ID, supabase } from "../lib/supabase";
 import {
   calculateFinancials,
   getEffectiveProductPrice,
@@ -40,6 +41,39 @@ const roastLevels = [
   "لایت",
 ];
 const pad2 = (n: number) => String(n).padStart(2, "0");
+const faCollator = new Intl.Collator("fa", { numeric: true, sensitivity: "base" });
+const supplierStatusSortValue = (row: R) => {
+  if (row.fetchStatus === "error") return "خطای دریافت";
+  if (row.sourceStatus?.includes("contact-only")) return "فقط تماس";
+  if (row.stale === true) return "قدیمی";
+  if (row.stale === false) return "به‌روز";
+  return "تازگی نامشخص";
+};
+const supplierSortValue = (row: R, key: string) => {
+  if (key === "status") return supplierStatusSortValue(row);
+  return row[key];
+};
+const sortSupplierRows = (
+  rows: R[],
+  sort: { key: string; direction: "asc" | "desc" },
+) =>
+  [...rows].sort((a, b) => {
+    const aValue = supplierSortValue(a, sort.key),
+      bValue = supplierSortValue(b, sort.key),
+      aEmpty =
+        aValue == null || aValue === "" || aValue === "—" ||
+        (sort.key === "price" && !(Number(aValue) > 0)),
+      bEmpty =
+        bValue == null || bValue === "" || bValue === "—" ||
+        (sort.key === "price" && !(Number(bValue) > 0));
+    if (aEmpty !== bEmpty) return aEmpty ? 1 : -1;
+    if (aEmpty && bEmpty) return 0;
+    const comparison =
+      sort.key === "price"
+        ? Number(aValue) - Number(bValue)
+        : faCollator.compare(String(aValue), String(bValue));
+    return sort.direction === "asc" ? comparison : -comparison;
+  });
 const localIsoDate = (date = new Date()) =>
   `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
 const reportWindow = (range: string) => {
@@ -56,66 +90,16 @@ const reportWindow = (range: string) => {
     g = toGregorian(startJ[0], startJ[1], startJ[2]);
   return { from: `${g.gy}-${pad2(g.gm)}-${pad2(g.gd)}`, to };
 };
-const formulas = {
-  اوکونومی: [70, 20, 10],
-  لوکس: [60, 20, 20],
-  اسپشیال: [50, 30, 20],
-};
 const defaults: R = {
-  purchases: [
-    { id: 1, bean: beans[0], kg: 450, total: 189 },
-    { id: 2, bean: beans[1], kg: 300, total: 126 },
-    { id: 3, bean: beans[2], kg: 250, total: 105 },
-  ],
-  roasts: [
-    { id: 1, bean: beans[0], input: 400 },
-    { id: 2, bean: beans[1], input: 114 },
-    { id: 3, bean: beans[2], input: 86 },
-  ],
-  products: Object.entries(formulas).map(([name, p], i) => ({
-    id: i + 1,
-    name,
-    price: 780000,
-    formula: p.map((pct, j) => ({ bean: beans[j], pct })),
-  })),
-  mixes: [{ id: 1, date: "۱۴۰۵/۰۴/۱۰", product: "رویش", kg: 500 }],
-  customers: [
-    {
-      id: 1,
-      name: "مشتری نمونه",
-      phone: "۰۹۱۲xxxxxxx",
-      addresses: ["آدرس نمونه"],
-    },
-  ],
-  sales: [
-    {
-      id: 1,
-      date: "۱۴۰۵/۰۴/۱۲",
-      customer: "مشتری نمونه",
-      product: "رویش",
-      kg: 410,
-      total: 319.8,
-    },
-  ],
-  receipts: [
-    {
-      id: 1,
-      date: "۱۴۰۵/۰۴/۱۳",
-      customer: "مشتری نمونه",
-      amount: 250,
-      method: "کارت به کارت",
-    },
-  ],
-  checks: [
-    {
-      id: 1,
-      customer: "مشتری نمونه",
-      amount: 35,
-      due: "۱۴۰۵/۰۴/۲۴",
-      status: "نزد ما",
-    },
-  ],
-  expenses: [{ id: 1, title: "بسته‌بندی و حمل", amount: 49 }],
+  purchases: [],
+  roasts: [],
+  products: [],
+  mixes: [],
+  customers: [],
+  sales: [],
+  receipts: [],
+  checks: [],
+  expenses: [],
   priceHistory: [],
   supplierSources: [],
   supplierQuotes: [],
@@ -252,78 +236,7 @@ const migrate = (x: R) => {
     },
   };
 };
-defaults.mixes = defaults.mixes.map((m: R) => ({
-  ...m,
-  product: renameProduct(m.product),
-}));
-defaults.sales = defaults.sales.map((s: R) => ({
-  ...s,
-  product: renameProduct(s.product),
-}));
 defaults.settings.thanks = "با تشکر از انتخاب شما";
-defaults.purchases = [
-  ["2026-07-01", beans[0], 200, 84],
-  ["2026-07-02", beans[1], 150, 63],
-  ["2026-07-03", beans[2], 100, 42],
-  ["2026-07-04", beans[0], 150, 63],
-  ["2026-07-06", beans[1], 150, 63],
-  ["2026-07-08", beans[2], 80, 33.6],
-  ["2026-07-10", beans[0], 100, 42],
-  ["2026-07-12", beans[2], 70, 29.4],
-].map((x: any[], i) => ({
-  id: i + 1,
-  date: x[0],
-  bean: x[1],
-  kg: x[2],
-  total: x[3],
-}));
-defaults.purchases = defaults.purchases.map((p: R) => ({
-  ...p,
-  unitPriceToman: p.unitPriceToman || Math.round((p.total * 1e6) / p.kg),
-  totalToman: p.totalToman || Math.round(p.total * 1e6),
-}));
-defaults.roasts = [
-  { id: 1, date: "2026-07-04", bean: beans[0], input: 400 },
-  { id: 2, date: "2026-07-07", bean: beans[1], input: 114 },
-  { id: 3, date: "2026-07-09", bean: beans[2], input: 86 },
-];
-defaults.mixes = [
-  { id: 1, date: "2026-07-01", product: "اوکونومی", kg: 260 },
-  { id: 2, date: "2026-07-02", product: "لوکس", kg: 90 },
-  { id: 3, date: "2026-07-03", product: "اسپشیال", kg: 100 },
-];
-defaults.sales = [
-  ["2026-07-01", "اوکونومی", 20, 15.6],
-  ["2026-07-02", "لوکس", 12, 10.2],
-  ["2026-07-03", "اسپشیال", 8, 7.6],
-  ["2026-07-04", "اوکونومی", 18, 14.4],
-  ["2026-07-05", "لوکس", 14, 12.1],
-  ["2026-07-06", "اسپشیال", 10, 9.8],
-  ["2026-07-07", "اوکونومی", 22, 17.4],
-  ["2026-07-08", "لوکس", 16, 13.8],
-  ["2026-07-09", "اسپشیال", 12, 11.5],
-  ["2026-07-10", "اوکونومی", 24, 19.1],
-  ["2026-07-11", "لوکس", 18, 15.4],
-  ["2026-07-12", "اسپشیال", 14, 13.5],
-].map((x: any[], i) => ({
-  id: i + 1,
-  date: x[0],
-  product: x[1],
-  kg: x[2],
-  total: x[3],
-  customer: "مشتری نمونه",
-}));
-defaults.receipts = defaults.sales.slice(0, 9).map((x: R, i: number) => ({
-  id: i + 1,
-  date: x.date,
-  customer: x.customer,
-  amount: +(x.total * 0.9).toFixed(1),
-  method: "کارت به کارت",
-}));
-defaults.expenses = [
-  { id: 1, date: "2026-07-04", title: "بسته‌بندی", amount: 8 },
-  { id: 2, date: "2026-07-09", title: "حمل", amount: 6 },
-];
 const f = (n: number) =>
   new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 1 }).format(n);
 const fm = (n: number) =>
@@ -404,8 +317,18 @@ export default function CoffeeApp() {
     [desktopReady, setDesktopReady] = useState(false),
     [desktopStatus, setDesktopStatus] = useState("مرورگر محلی"),
     [desktopInfo, setDesktopInfo] = useState<R | null>(null),
-    [priceSyncing, setPriceSyncing] = useState(false);
+    [priceSyncing, setPriceSyncing] = useState(false),
+    [authReady, setAuthReady] = useState(false),
+    [session, setSession] = useState<R | null>(null),
+    [cloudReady, setCloudReady] = useState(false),
+    [cloudStatus, setCloudStatus] = useState("در حال اتصال…"),
+    [supplierSort, setSupplierSort] = useState<{
+      key: string;
+      direction: "asc" | "desc";
+    }>({ key: "name", direction: "asc" });
   const desktopRevisionRef = useRef(0),
+    cloudRevisionRef = useRef(0),
+    applyingCloudStateRef = useRef(false),
     priceSyncingRef = useRef(false),
     restoreInProgressRef = useRef(false);
   const desktopSaveQueueRef=useRef<Promise<any>>(Promise.resolve()),latestDataRef=useRef(data);
@@ -460,6 +383,29 @@ export default function CoffeeApp() {
       priceSyncingRef.current = false;
       setPriceSyncing(false);
     }
+  }, []);
+  useEffect(() => {
+    let active = true;
+    void supabase.auth.getSession().then(({ data: authData }) => {
+      if (!active) return;
+      setSession(authData.session);
+      setAuthReady(true);
+    });
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      if (!active) return;
+      setSession(nextSession);
+      setAuthReady(true);
+      if (!nextSession) {
+        setCloudReady(false);
+        setCloudStatus("خارج از حساب");
+      }
+    });
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
   }, []);
   useEffect(() => {
     (async () => {
@@ -522,9 +468,119 @@ export default function CoffeeApp() {
     })();
   }, []);
   useEffect(() => {
+    if (!authReady || !session?.user?.id || !desktopReady) return;
+    let active = true;
+    setCloudReady(false);
+    setCloudStatus("در حال دریافت اطلاعات مشترک…");
+    void (async () => {
+      const { data: cloudRow, error } = await supabase
+        .from("bahar_workspaces")
+        .select("state,revision,updated_at")
+        .eq("id", BAHAR_WORKSPACE_ID)
+        .single();
+      if (!active) return;
+      if (error || !cloudRow) {
+        setCloudStatus("خطا در دریافت اطلاعات مشترک");
+        setMsg("اتصال به دیتابیس مشترک برقرار نشد؛ دوباره وارد شوید");
+        return;
+      }
+      const shared = migrate(cloudRow.state);
+      applyingCloudStateRef.current = true;
+      latestDataRef.current = shared;
+      setData(shared);
+      cloudRevisionRef.current = Number(cloudRow.revision || 0);
+      setCloudStatus("آنلاین و همگام");
+      setCloudReady(true);
+      if (window.baharDesktop) void queueDesktopSave(shared);
+    })();
+
+    const channel = supabase
+      .channel(`bahar-workspace-${BAHAR_WORKSPACE_ID}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "bahar_workspaces",
+          filter: `id=eq.${BAHAR_WORKSPACE_ID}`,
+        },
+        (payload) => {
+          const remote = payload.new as R,
+            revision = Number(remote.revision || 0);
+          if (
+            !active ||
+            remote.updated_by === session.user.id ||
+            revision <= cloudRevisionRef.current
+          )
+            return;
+          const shared = migrate(remote.state);
+          applyingCloudStateRef.current = true;
+          cloudRevisionRef.current = revision;
+          latestDataRef.current = shared;
+          setData(shared);
+          setCloudStatus("تغییرات کاربر دیگر دریافت شد");
+          if (window.baharDesktop) void queueDesktopSave(shared);
+        },
+      )
+      .subscribe();
+    return () => {
+      active = false;
+      void supabase.removeChannel(channel);
+    };
+  }, [authReady, session?.user?.id, desktopReady]);
+  useEffect(() => {
     if (ready && !window.baharDesktop)
       localStorage.setItem("bahar-coffee-data-v2", JSON.stringify(data));
   }, [data, ready]);
+  useEffect(() => {
+    if (!ready || !cloudReady || !session?.user?.id) return;
+    if (applyingCloudStateRef.current) {
+      applyingCloudStateRef.current = false;
+      return;
+    }
+    const timer = setTimeout(() => {
+      void (async () => {
+        const expectedRevision = cloudRevisionRef.current,
+          { data: updated, error } = await supabase
+            .from("bahar_workspaces")
+            .update({
+              state: data,
+              revision: expectedRevision + 1,
+              updated_at: new Date().toISOString(),
+              updated_by: session.user.id,
+            })
+            .eq("id", BAHAR_WORKSPACE_ID)
+            .eq("revision", expectedRevision)
+            .select("revision");
+        if (error) {
+          setCloudStatus("خطا در ذخیره آنلاین");
+          setMsg("ذخیره آنلاین ناموفق بود؛ نسخه محلی حفظ شد");
+          return;
+        }
+        if (!updated?.length) {
+          setCloudStatus("تعارض هم‌زمان؛ در حال تازه‌سازی…");
+          const { data: latest } = await supabase
+            .from("bahar_workspaces")
+            .select("state,revision")
+            .eq("id", BAHAR_WORKSPACE_ID)
+            .single();
+          if (latest) {
+            const shared = migrate(latest.state);
+            applyingCloudStateRef.current = true;
+            cloudRevisionRef.current = Number(latest.revision || 0);
+            latestDataRef.current = shared;
+            setData(shared);
+            setMsg("تغییر هم‌زمان کاربر دیگر دریافت شد؛ دوباره تغییرت را ثبت کن");
+            setCloudStatus("آنلاین و همگام");
+          }
+          return;
+        }
+        cloudRevisionRef.current = Number(updated[0].revision);
+        setCloudStatus("آنلاین و همگام");
+      })();
+    }, 650);
+    return () => clearTimeout(timer);
+  }, [data, ready, cloudReady, session?.user?.id]);
   useEffect(()=>{latestDataRef.current=data},[data]);
   useEffect(() => {
     const api = window.baharDesktop,
@@ -676,6 +732,18 @@ export default function CoffeeApp() {
         </select>
       </label>
     );
+  if (!authReady)
+    return <div className="cloud-loading">در حال بررسی ورود امن…</div>;
+  if (!session) return <LoginGate />;
+  if (!cloudReady)
+    return (
+      <div className="cloud-loading">
+        <b>{cloudStatus}</b>
+        <button type="button" onClick={() => void supabase.auth.signOut()}>
+          خروج از حساب
+        </button>
+      </div>
+    );
   return (
     <main className="app" dir="rtl">
       <aside>
@@ -701,7 +769,13 @@ export default function CoffeeApp() {
             </button>
           ))}
         </nav>
-        <div className="local">● ذخیره محلی فعال</div>
+        <div className="local cloud-account">
+          <b>● {cloudStatus}</b>
+          <small dir="ltr">{session.user.email}</small>
+          <button type="button" onClick={() => void supabase.auth.signOut()}>
+            خروج
+          </button>
+        </div>
       </aside>
       <section className="main">
         <header>
@@ -1678,9 +1752,27 @@ export default function CoffeeApp() {
             fetchError: source.lastFetchError || "",
           })),
       ],
+      sortedSupplierRows = sortSupplierRows(supplierRows, supplierSort),
+      supplierColumns = [
+        ["name", "تأمین‌کننده"],
+        ["contact", "شماره / آیدی"],
+        ["link", "لینک عمومی"],
+        ["item", "محصول یا دانه"],
+        ["price", "قیمت هر کیلو"],
+        ["observedAt", "تاریخ منبع"],
+        ["fetchedAt", "تاریخ دریافت"],
+        ["status", "وضعیت"],
+      ],
       historyRows = [...(data.priceHistory || [])].sort((a: R, b: R) =>
         String(b.date || "").localeCompare(String(a.date || "")),
       );
+
+    const toggleSupplierSort = (key: string) =>
+      setSupplierSort((current) => ({
+        key,
+        direction:
+          current.key === key && current.direction === "asc" ? "desc" : "asc",
+      }));
 
     const savePrice = () => {
       const price = Number(priceValue),
@@ -1889,19 +1981,46 @@ export default function CoffeeApp() {
             <table>
               <thead>
                 <tr>
-                  <th>تأمین‌کننده</th>
-                  <th>شماره / آیدی</th>
-                  <th>لینک عمومی</th>
-                  <th>محصول یا دانه</th>
-                  <th>قیمت هر کیلو</th>
-                  <th>تاریخ منبع</th>
-                  <th>تاریخ دریافت</th>
-                  <th>وضعیت</th>
+                  {supplierColumns.map(([key, label]) => {
+                    const active = supplierSort.key === key;
+                    return (
+                      <th
+                        key={key}
+                        aria-sort={
+                          active
+                            ? supplierSort.direction === "asc"
+                              ? "ascending"
+                              : "descending"
+                            : "none"
+                        }
+                      >
+                        <button
+                          type="button"
+                          className={`sort-head${active ? " active" : ""}`}
+                          onClick={() => toggleSupplierSort(key)}
+                          title={`${label}؛ مرتب‌سازی ${
+                            active && supplierSort.direction === "asc"
+                              ? "از بیشتر به کمتر"
+                              : "از کمتر به بیشتر"
+                          }`}
+                        >
+                          <span>{label}</span>
+                          <i aria-hidden="true">
+                            {active
+                              ? supplierSort.direction === "asc"
+                                ? "▲"
+                                : "▼"
+                              : "↕"}
+                          </i>
+                        </button>
+                      </th>
+                    );
+                  })}
                 </tr>
               </thead>
               <tbody>
-                {supplierRows.length > 0 ? (
-                  supplierRows.map((row: R) => (
+                {sortedSupplierRows.length > 0 ? (
+                  sortedSupplierRows.map((row: R) => (
                     <tr key={row.id}>
                       <td>{row.name}</td>
                       <td dir="ltr">{row.contact}</td>
@@ -2243,11 +2362,11 @@ export default function CoffeeApp() {
           <button
             className="danger"
             onClick={() =>
-              confirm("همه داده‌ها با نمونه اولیه جایگزین شوند؟") &&
-              setData(structuredClone(defaults))
+              confirm("همه داده‌های عملیاتی پاک شوند؟ تنظیمات کسب‌وکار حفظ می‌شود.") &&
+              setData({ ...structuredClone(defaults), settings: data.settings })
             }
           >
-            بازنشانی داده آزمایشی
+            پاک‌کردن داده‌های عملیاتی
           </button>
         </div>
         {window.baharDesktop&&<div className="desktop-tools"><h2>SQLite دسکتاپ</h2><p>{desktopStatus} · نسخه {desktopRevision}</p><small>{desktopInfo?.dbPath}</small><div className="backup"><button onClick={async()=>{try{const b=await window.baharDesktop!.backupNow();setMsg(`بکاپ ساخته شد: ${b.path}`)}catch{setMsg("خطا در بکاپ SQLite")}}}>بکاپ اکنون</button><button onClick={async()=>{try{const h=await window.baharDesktop!.health();setMsg(h.quickCheck?.[0]?.quick_check==="ok"?"سلامت SQLite تأیید شد":"SQLite نیاز به بررسی دارد")}catch{setMsg("خطا در بررسی سلامت")}}}>بررسی سلامت</button><button onClick={async()=>{if(restoreInProgressRef.current)return;restoreInProgressRef.current=true;try{await desktopSaveQueueRef.current.catch(()=>{});const list=await window.baharDesktop!.listBackups(),last=list[0];if(!last)return setMsg("بکاپی موجود نیست");if(confirm(`بازیابی ${last.path}؟`)){const r=await window.baharDesktop!.restoreBackup(last.path),restored=migrate(r.state);latestDataRef.current=restored;setData(restored);setDesktopRevision(r.revision);desktopRevisionRef.current=r.revision;setMsg("بکاپ SQLite بازیابی شد")}}catch{setMsg("بازیابی SQLite ناموفق بود")}finally{restoreInProgressRef.current=false}}}>بازیابی آخرین بکاپ</button></div></div>}
@@ -2257,6 +2376,59 @@ export default function CoffeeApp() {
       </Card>
     );
   }
+}
+
+function LoginGate() {
+  const [email, setEmail] = useState(""),
+    [password, setPassword] = useState(""),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState("");
+  return (
+    <main className="login-screen" dir="rtl">
+      <form
+        className="login-card"
+        onSubmit={(event) => {
+          event.preventDefault();
+          setBusy(true);
+          setError("");
+          void supabase.auth
+            .signInWithPassword({ email: email.trim(), password })
+            .then(({ error: authError }) => {
+              if (authError) setError("ایمیل یا رمز عبور درست نیست");
+            })
+            .finally(() => setBusy(false));
+        }}
+      >
+        <img src="./bahar-coffee-logo.png" alt="قهوه بحار" />
+        <h1>ورود به قهوه بحار</h1>
+        <p>فقط دو حساب تأییدشده امکان ورود دارند.</p>
+        <label>
+          ایمیل
+          <input
+            dir="ltr"
+            type="email"
+            autoComplete="username"
+            required
+            value={email}
+            onChange={(event) => setEmail(event.target.value)}
+          />
+        </label>
+        <label>
+          رمز عبور
+          <input
+            dir="ltr"
+            type="password"
+            autoComplete="current-password"
+            required
+            value={password}
+            onChange={(event) => setPassword(event.target.value)}
+          />
+        </label>
+        {error && <div className="login-error">{error}</div>}
+        <button disabled={busy}>{busy ? "در حال ورود…" : "ورود"}</button>
+      </form>
+    </main>
+  );
 }
 
 function Crud({ title, note, fields, save, heads, rows }: R) {
