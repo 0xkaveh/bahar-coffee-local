@@ -331,6 +331,11 @@ export default function CoffeeApp() {
     [pcts, setPcts] = useState([70, 20, 10, 0]),
     [reportRange, setReportRange] = useState("همه"),
     [selectedInvoice, setSelectedInvoice] = useState<R | null>(null),
+    [undoAction, setUndoAction] = useState<{
+      id: string;
+      label: string;
+      restore: () => void;
+    } | null>(null),
     [saleItems, setSaleItems] = useState<R[]>(() => [freshSaleItem()]),
     [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null),
     [desktopRevision, setDesktopRevision] = useState(0),
@@ -367,6 +372,25 @@ export default function CoffeeApp() {
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [mobileMenuOpen]);
+  useEffect(() => {
+    if (!undoAction) return;
+    const timer = window.setTimeout(() => setUndoAction(null), 30_000),
+      undoWithKeyboard = (event: KeyboardEvent) => {
+        const target = event.target as HTMLElement | null,
+          editingText = target?.matches("input, textarea, [contenteditable='true']");
+        if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "z" || editingText)
+          return;
+        event.preventDefault();
+        undoAction.restore();
+        setUndoAction(null);
+        setMsg("اطلاعات حذف‌شده برگردانده شد");
+      };
+    window.addEventListener("keydown", undoWithKeyboard);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("keydown", undoWithKeyboard);
+    };
+  }, [undoAction]);
   const desktopSaveQueueRef=useRef<Promise<any>>(Promise.resolve()),latestDataRef=useRef(data);
   const queueDesktopSave=(snapshot:R)=>{const api=window.baharDesktop;if(!api||restoreInProgressRef.current)return Promise.resolve();const task=desktopSaveQueueRef.current.catch(()=>{}).then(async()=>{const r=await api.saveState(snapshot,desktopRevisionRef.current);desktopRevisionRef.current=r.revision;setDesktopRevision(r.revision);setDesktopStatus("SQLite فعال");return r});desktopSaveQueueRef.current=task.catch(()=>{setDesktopStatus("SQLite خطا")});return task};
   const runSupplierSync = useCallback(async (automatic = false) => {
@@ -739,6 +763,18 @@ export default function CoffeeApp() {
       Number(selectedInvoiceCustomerLedger?.debt || 0) - Number(selectedInvoiceLedger?.open || 0),
       0,
     );
+  const offerUndo = (label: string, restore: () => void) =>
+      setUndoAction({
+        id: globalThis.crypto?.randomUUID?.() || `${Date.now()}-undo`,
+        label,
+        restore,
+      }),
+    runUndo = () => {
+      if (!undoAction) return;
+      undoAction.restore();
+      setUndoAction(null);
+      setMsg("اطلاعات حذف‌شده برگردانده شد");
+    };
   const resetForm = () => {
       setForm(freshForm());
       setSaleItems([freshSaleItem()]);
@@ -747,7 +783,11 @@ export default function CoffeeApp() {
     },
     startEdit = (collection: string, row: R, values: R = row) => {
       setEditing({ collection, id: String(row.id) });
-      setForm({ ...freshForm(), ...values });
+      setForm({
+        ...freshForm(),
+        ...values,
+        ...(collection === "sales" ? { finalTotal: values.total } : {}),
+      });
       if (collection === "sales") setSaleItems(getSaleItems(row).map((item: R) => ({ ...item })));
       window.scrollTo({ top: 0, behavior: "smooth" });
       setMsg("در حال ویرایش؛ پس از اصلاح روی «ثبت تغییرات» بزنید");
@@ -760,14 +800,24 @@ export default function CoffeeApp() {
           consumedKg = data.roasts
             .filter((item: R) => item.bean === row.bean)
             .reduce((sum: number, item: R) => sum + (+item.input || 0), 0);
-        if (remainingKg + 1e-9 < consumedKg)
-          return setMsg("این خرید قابل حذف نیست؛ بخشی از آن قبلاً وارد رُست شده است. ابتدا رکورد رُست را اصلاح کنید.");
+        if (remainingKg + 1e-9 < consumedKg) {
+          setMsg("این خرید قابل حذف نیست؛ بخشی از آن قبلاً وارد رُست شده است. ابتدا رکورد رُست را اصلاح کنید.");
+          return false;
+        }
       }
-      if (collection === "roasts" && (C.roasted[row.bean] || 0) - (+row.input || 0) * 0.88 < -1e-9)
-        return setMsg("این رُست قابل حذف نیست؛ بخشی از خروجی آن در تولید محصول مصرف شده است.");
-      if (collection === "mixes" && (C.final[row.product] || 0) - (+row.kg || 0) < -1e-9)
-        return setMsg("این تولید قابل حذف نیست؛ بخشی از محصول آن فروخته شده است.");
-      if (!confirm(warning)) return;
+      if (collection === "roasts" && (C.roasted[row.bean] || 0) - (+row.input || 0) * 0.88 < -1e-9) {
+        setMsg("این رُست قابل حذف نیست؛ بخشی از خروجی آن در تولید محصول مصرف شده است.");
+        return false;
+      }
+      if (collection === "mixes" && (C.final[row.product] || 0) - (+row.kg || 0) < -1e-9) {
+        setMsg("این تولید قابل حذف نیست؛ بخشی از محصول آن فروخته شده است.");
+        return false;
+      }
+      if (!confirm(warning)) return false;
+      const originalIndex = (data[collection] || []).findIndex(
+          (item: R) => String(item.id) === String(row.id),
+        ),
+        deletedRow = structuredClone(row);
       setData((current: R) => ({
         ...current,
         [collection]: (current[collection] || []).filter(
@@ -776,7 +826,17 @@ export default function CoffeeApp() {
       }));
       if (editing?.collection === collection && editing.id === String(row.id))
         resetForm();
-      setMsg("رکورد حذف شد");
+      offerUndo("رکورد حذف شد", () =>
+        setData((current: R) => {
+          const rows = [...(current[collection] || [])];
+          if (rows.some((item: R) => String(item.id) === String(deletedRow.id)))
+            return current;
+          rows.splice(Math.max(0, Math.min(originalIndex, rows.length)), 0, deletedRow);
+          return { ...current, [collection]: rows };
+        }),
+      );
+      setMsg("رکورد حذف شد؛ تا ۳۰ ثانیه امکان بازگردانی دارید");
+      return true;
     },
     rowActions = (collection: string, row: R, values: R = row, warning?: string) => (
       <div className="row-actions">
@@ -996,6 +1056,18 @@ export default function CoffeeApp() {
             {msg} ×
           </div>
         )}
+        {undoAction && (
+          <div className="undo-toast" role="status" aria-live="polite">
+            <span>{undoAction.label}</span>
+            <button type="button" onClick={runUndo}>برگرداندن</button>
+            <button
+              type="button"
+              className="undo-dismiss"
+              aria-label="بستن پیام بازگردانی"
+              onClick={() => setUndoAction(null)}
+            >×</button>
+          </div>
+        )}
         {Page()}
         {selectedInvoice && (
           <InvoiceModal
@@ -1022,7 +1094,7 @@ export default function CoffeeApp() {
           saleLineRows.reduce((o: R, item: R) => {
             o[item.product] ??= { name: item.product, kg: 0, revenue: 0 };
             o[item.product].kg += +item.kg || 0;
-            o[item.product].revenue += +item.productTotal || 0;
+            o[item.product].revenue += +(item.netProductTotal ?? item.productTotal) || 0;
             return o;
           }, {}),
         ).sort((a: any, b: any) => b.kg - a.kg),
@@ -1471,7 +1543,7 @@ export default function CoffeeApp() {
         }, {})),
         productSummary = Object.values(lines.reduce((map: R, item: R) => {
           map[item.product] ??= { product: item.product, kg: 0, amount: 0 };
-          map[item.product].kg += Number(item.kg || 0); map[item.product].amount += Number(item.productTotal || 0);
+          map[item.product].kg += Number(item.kg || 0); map[item.product].amount += Number(item.netProductTotal ?? item.productTotal ?? 0);
           return map;
         }, {})).sort((a: any, b: any) => b.amount - a.amount),
         lastSale = [...sales].sort((a: R, b: R) => String(b.date || "").localeCompare(String(a.date || "")))[0],
@@ -2012,7 +2084,7 @@ export default function CoffeeApp() {
           <div className="card table">
             <div className="table-heading"><h2>سوابق پرداخت سهم شریک</h2><p>این پرداخت‌ها هزینه عملیاتی نیستند؛ تسویه سهم سود ماه قبل‌اند.</p></div>
             <div className="scroll"><table><thead><tr><th>ماه سود</th><th>تاریخ پرداخت</th><th>نرخ</th><th>مبنای سود</th><th>مبلغ</th><th>توضیح</th><th>عملیات</th></tr></thead><tbody>
-              {(data.partnerSettlements || []).length ? [...data.partnerSettlements].sort((a: R, b: R) => String(b.paymentDate || "").localeCompare(String(a.paymentDate || ""))).map((row: R) => <tr key={row.id}><td>{row.periodLabel || row.periodKey}</td><td>{toFaDate(row.paymentDate)}</td><td>{fm(row.rate)}٪</td><td>{moneyThousandLabel(row.profitBase)}</td><td>{moneyThousandLabel(row.amount)}</td><td>{row.note}</td><td><div className="row-actions"><button type="button" className="link" onClick={() => { setSettlementEditingId(String(row.id)); setSettlementForm({ ...row }); window.scrollTo({ top: 0, behavior: "smooth" }); }}>ویرایش</button><button type="button" className="link danger" onClick={() => { if (!confirm("این پرداخت شریک حذف شود؟ مانده تسویه دوباره محاسبه می‌شود.")) return; setData((current: R) => ({ ...current, partnerSettlements: (current.partnerSettlements || []).filter((item: R) => String(item.id) !== String(row.id)) })); if (settlementEditingId === String(row.id)) resetSettlementForm(); setMsg("پرداخت شریک حذف شد"); }}>حذف</button></div></td></tr>) : <tr><td className="empty-row" colSpan={7}>هنوز پرداختی برای سهم شریک ثبت نشده است.</td></tr>}
+              {(data.partnerSettlements || []).length ? [...data.partnerSettlements].sort((a: R, b: R) => String(b.paymentDate || "").localeCompare(String(a.paymentDate || ""))).map((row: R) => <tr key={row.id}><td>{row.periodLabel || row.periodKey}</td><td>{toFaDate(row.paymentDate)}</td><td>{fm(row.rate)}٪</td><td>{moneyThousandLabel(row.profitBase)}</td><td>{moneyThousandLabel(row.amount)}</td><td>{row.note}</td><td><div className="row-actions"><button type="button" className="link" onClick={() => { setSettlementEditingId(String(row.id)); setSettlementForm({ ...row }); window.scrollTo({ top: 0, behavior: "smooth" }); }}>ویرایش</button><button type="button" className="link danger" onClick={() => { if (removeRecord("partnerSettlements", row, "این پرداخت شریک حذف شود؟ مانده تسویه دوباره محاسبه می‌شود.") && settlementEditingId === String(row.id)) resetSettlementForm(); }}>حذف</button></div></td></tr>) : <tr><td className="empty-row" colSpan={7}>هنوز پرداختی برای سهم شریک ثبت نشده است.</td></tr>}
             </tbody></table></div>
           </div>
         </>
@@ -2422,16 +2494,41 @@ export default function CoffeeApp() {
                 data.sales.some((sale: R) => getSaleItems(sale).some((item: R) => item.product === x.name))
               )
                 return setMsg("قابل حذف نیست؛ سابقه دارد");
-              if (confirm("محصول حذف شود؟"))
-                setData({
-                  ...data,
-                  products: data.products.filter((p: R) => p.id !== x.id),
-                  priceHistory: (data.priceHistory || []).filter(
-                    (row: R) =>
-                      String(row.productId ?? "") !== String(x.id) &&
-                      row.product !== x.name,
-                  ),
-                });
+              if (!confirm("محصول حذف شود؟")) return;
+              const productIndex = data.products.findIndex((p: R) => String(p.id) === String(x.id)),
+                deletedProduct = structuredClone(x),
+                deletedHistory = structuredClone((data.priceHistory || []).filter(
+                  (row: R) =>
+                    String(row.productId ?? "") === String(x.id) ||
+                    row.product === x.name,
+                ));
+              setData((current: R) => ({
+                ...current,
+                products: current.products.filter((p: R) => String(p.id) !== String(x.id)),
+                priceHistory: (current.priceHistory || []).filter(
+                  (row: R) =>
+                    String(row.productId ?? "") !== String(x.id) &&
+                    row.product !== x.name,
+                ),
+              }));
+              offerUndo(`محصول «${x.name}» حذف شد`, () =>
+                setData((current: R) => {
+                  const products = [...current.products],
+                    priceHistory = [...(current.priceHistory || [])];
+                  if (!products.some((p: R) => String(p.id) === String(deletedProduct.id)))
+                    products.splice(Math.max(0, Math.min(productIndex, products.length)), 0, deletedProduct);
+                  for (const historyRow of deletedHistory) {
+                    const exists = priceHistory.some((item: R) =>
+                      historyRow.id != null
+                        ? String(item.id) === String(historyRow.id)
+                        : String(item.productId ?? item.product) === String(historyRow.productId ?? historyRow.product) && item.date === historyRow.date,
+                    );
+                    if (!exists) priceHistory.push(historyRow);
+                  }
+                  return { ...current, products, priceHistory };
+                }),
+              );
+              setMsg("محصول حذف شد؛ تا ۳۰ ثانیه امکان بازگردانی دارید");
               }}
             >حذف</button>
           </div>,
@@ -2956,6 +3053,7 @@ export default function CoffeeApp() {
                               const product = data.products.find(
                                   (item: R) => String(item.id) === String(row.productId) || item.name === row.product,
                                 ),
+                                deletedPrice = structuredClone(row),
                                 remaining = (data.priceHistory || []).filter((item: R) => item !== row),
                                 nextPrice = product
                                   ? getEffectiveProductPrice(remaining, product, 0, localIsoDate()).price
@@ -2969,7 +3067,34 @@ export default function CoffeeApp() {
                                     : item,
                                 ),
                               });
-                              setMsg("سابقه قیمت حذف شد");
+                              offerUndo("سابقه قیمت حذف شد", () =>
+                                setData((current: R) => {
+                                  const exists = (current.priceHistory || []).some((item: R) =>
+                                      deletedPrice.id != null
+                                        ? String(item.id) === String(deletedPrice.id)
+                                        : String(item.productId ?? item.product) === String(deletedPrice.productId ?? deletedPrice.product) && item.date === deletedPrice.date,
+                                    ),
+                                    priceHistory = exists
+                                      ? current.priceHistory || []
+                                      : [...(current.priceHistory || []), deletedPrice],
+                                    currentProduct = current.products.find((item: R) =>
+                                      String(item.id) === String(deletedPrice.productId) || item.name === deletedPrice.product,
+                                    ),
+                                    restoredPrice = currentProduct
+                                      ? getEffectiveProductPrice(priceHistory, currentProduct, currentProduct.price, localIsoDate()).price
+                                      : 0;
+                                  return {
+                                    ...current,
+                                    priceHistory,
+                                    products: current.products.map((item: R) =>
+                                      currentProduct && String(item.id) === String(currentProduct.id)
+                                        ? { ...item, price: restoredPrice }
+                                        : item,
+                                    ),
+                                  };
+                                }),
+                              );
+                              setMsg("سابقه قیمت حذف شد؛ تا ۳۰ ثانیه امکان بازگردانی دارید");
                             }}
                           >حذف</button>
                         </div>
@@ -3013,7 +3138,17 @@ export default function CoffeeApp() {
       }),
       productTotal = normalizedItems.reduce((sum: number, item: R) => sum + item.productTotal, 0),
       totalKg = normalizedItems.reduce((sum: number, item: R) => sum + item.kg, 0),
-      total = productTotal + (shippingPayer === "با مشتری" ? shippingCost : 0),
+      customerShipping = shippingPayer === "با مشتری" ? shippingCost : 0,
+      listTotal = productTotal + customerShipping,
+      hasFinalTotalOverride = form.finalTotal !== "" && form.finalTotal != null,
+      total = hasFinalTotalOverride ? Number(form.finalTotal) : listTotal,
+      discountAmount = Math.max(listTotal - (Number.isFinite(total) ? total : 0), 0),
+      netProductBudget = Math.max((Number.isFinite(total) ? total : 0) - customerShipping, 0),
+      netRatio = productTotal > 0 ? Math.min(netProductBudget / productTotal, 1) : 0,
+      pricedItems = normalizedItems.map((item: R) => ({
+        ...item,
+        netProductTotal: item.productTotal * netRatio,
+      })),
       requestedByProduct = normalizedItems.reduce((map: R, item: R) => {
         map[item.product] = (map[item.product] || 0) + item.kg;
         return map;
@@ -3031,6 +3166,9 @@ export default function CoffeeApp() {
         normalizedItems.length > 0 &&
         normalizedItems.every((item: R) => item.product && item.kg > 0 && item.pricePerKg > 0) &&
         productTotal > 0 &&
+        Number.isFinite(total) &&
+        total >= 0 &&
+        total <= listTotal + 1e-9 &&
         Boolean(customerName) &&
         inventoryOk;
     return (
@@ -3086,16 +3224,62 @@ export default function CoffeeApp() {
                     <label>قیمت هر کیلو<input readOnly value={`${fThousandToman(calculated.pricePerKg || 0)} هزار تومان`} /></label>
                     <label>مبلغ ردیف<input readOnly value={moneyThousandLabel(calculated.productTotal || 0)} /></label>
                     <small className={(Number(item.kg) || 0) > stock + (editingByProduct[item.product] || 0) ? "stock-error" : ""}>موجودی فعلی: {f(stock)} کیلو</small>
-                    <button type="button" className="remove-line" disabled={saleItems.length === 1} onClick={() => setSaleItems(saleItems.filter((_: R, rowIndex: number) => rowIndex !== index))}>حذف ردیف</button>
+                    <button type="button" className="remove-line" disabled={saleItems.length === 1} onClick={() => {
+                      const deletedLine = structuredClone(item);
+                      setSaleItems(saleItems.filter((_: R, rowIndex: number) => rowIndex !== index));
+                      offerUndo("ردیف فاکتور حذف شد", () =>
+                        setSaleItems((current: R[]) => {
+                          if (current.some((row: R) => String(row.id) === String(deletedLine.id)))
+                            return current;
+                          const restored = [...current];
+                          restored.splice(Math.max(0, Math.min(index, restored.length)), 0, deletedLine);
+                          return restored;
+                        }),
+                      );
+                    }}>حذف ردیف</button>
                   </div>
                 );
               })}
               {data.products.length === 0 && <button type="button" className="product-create-shortcut" onClick={() => { resetForm(); setPage("محصولات و فرمول‌ها"); }}>ابتدا محصول را تعریف کنید</button>}
-              <div className="invoice-live-total"><span>{f(totalKg)} کیلو · {f(normalizedItems.length)} ردیف</span><strong>{moneyThousandLabel(total)}</strong></div>
+              <div className="invoice-live-total"><span>{f(totalKg)} کیلو · {f(normalizedItems.length)} ردیف · قبل از تخفیف {moneyThousandLabel(listTotal)}</span><strong>{moneyThousandLabel(total)}</strong></div>
+            </div>
+            <div className="invoice-adjustment full-field">
+              <div>
+                <span className="section-kicker">تسویه و توضیحات</span>
+                <h3>مبلغ نهایی فاکتور</h3>
+                <p>این مبلغ مبنای بدهی مشتری، سود و گزارش‌هاست.</p>
+              </div>
+              <MoneyInput
+                label="مبلغ نهایی قابل پرداخت پس از تخفیف"
+                value={(hasFinalTotalOverride ? total : listTotal) * 1000}
+                onValueChange={(value) => setForm({
+                  ...form,
+                  finalTotal: value == null ? null : value / 1000,
+                })}
+                unit="هزار تومان"
+                example="۴۰٬۰۰۰"
+              />
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => setForm({ ...form, finalTotal: null })}
+              >حذف تخفیف و محاسبه خودکار</button>
+              {total > listTotal + 1e-9 && <small className="bad">مبلغ نهایی نمی‌تواند از جمع قبل از تخفیف بیشتر باشد.</small>}
+              {discountAmount > 0 && <strong className="invoice-discount-preview">تخفیف: {moneyThousandLabel(discountAmount)}</strong>}
+              <label className="full-field">
+                یادداشت روی فاکتور
+                <textarea
+                  value={form.invoiceNote || ""}
+                  onChange={(event) => setForm({ ...form, invoiceNote: event.target.value })}
+                  placeholder="مثلاً تخفیف همکاری، شرایط تحویل یا هر نکته‌ای که باید روی فاکتور دیده شود"
+                />
+              </label>
             </div>
           </>
         }
         save={() => {
+          if (!Number.isFinite(total) || total < 0 || total > listTotal + 1e-9)
+            return setMsg("مبلغ نهایی باید صفر یا بیشتر و حداکثر برابر جمع قبل از تخفیف باشد");
           if (!ok)
             return setMsg(
               "فروش ثبت نشد: تاریخ شمسی معتبر، مقدار مثبت و موجودی کافی لازم است",
@@ -3108,7 +3292,7 @@ export default function CoffeeApp() {
               id: saleId,
               date: form.date,
               dueDate,
-              items: normalizedItems,
+              items: pricedItems,
               product: normalizedItems.length === 1 ? normalizedItems[0].product : `${normalizedItems.length} قلم محصول`,
               customer: customerName,
               address,
@@ -3117,7 +3301,10 @@ export default function CoffeeApp() {
               shippingCost,
               kg: totalKg,
               productTotal,
+              listTotal,
+              discountAmount,
               total,
+              invoiceNote: String(form.invoiceNote || "").trim(),
               pricePerKg: normalizedItems.length === 1 ? normalizedItems[0].pricePerKg : 0,
               cogsTotal: normalizedItems.reduce((sum: number, item: R) => sum + item.cogsTotal, 0),
             },
@@ -3168,13 +3355,29 @@ export default function CoffeeApp() {
               className="link danger"
               onClick={() => {
                 if (!confirm("این فاکتور حذف شود؟ موجودی، مطالبات و سود تغییر می‌کند. اگر دریافت مرتبط ثبت شده باشد به اعتبار مشتری تبدیل خواهد شد.")) return;
+                const saleIndex = data.sales.findIndex((sale: R) => String(sale.id) === String(x.id)),
+                  deletedSale = structuredClone(x),
+                  deletedExpenses = structuredClone(data.expenses.filter(
+                    (expense: R) => String(expense.saleId) === String(x.id),
+                  ));
                 setData((current: R) => ({
                   ...current,
                   sales: current.sales.filter((sale: R) => String(sale.id) !== String(x.id)),
                   expenses: current.expenses.filter((expense: R) => String(expense.saleId) !== String(x.id)),
                 }));
                 resetForm();
-                setMsg("فاکتور حذف شد");
+                offerUndo("فاکتور حذف شد", () =>
+                  setData((current: R) => {
+                    const sales = [...current.sales], expenses = [...current.expenses];
+                    if (!sales.some((sale: R) => String(sale.id) === String(deletedSale.id)))
+                      sales.splice(Math.max(0, Math.min(saleIndex, sales.length)), 0, deletedSale);
+                    for (const expense of deletedExpenses)
+                      if (!expenses.some((item: R) => String(item.id) === String(expense.id)))
+                        expenses.push(expense);
+                    return { ...current, sales, expenses };
+                  }),
+                );
+                setMsg("فاکتور حذف شد؛ تا ۳۰ ثانیه امکان بازگردانی دارید");
               }}
             >حذف</button>
           </div>,
@@ -3285,7 +3488,20 @@ export default function CoffeeApp() {
                 ibanComplete = String(account.iban || "").length === 26;
               return (
                 <div className="payment-settings-card" key={account.id || index}>
-                  <div className="payment-settings-title"><b>حساب {f(index + 1)}</b><button type="button" className="link danger" onClick={() => setPaymentAccounts(paymentAccounts.filter((_: R, accountIndex: number) => accountIndex !== index))}>حذف حساب</button></div>
+                  <div className="payment-settings-title"><b>حساب {f(index + 1)}</b><button type="button" className="link danger" onClick={() => {
+                    const deletedAccount = structuredClone(account);
+                    setPaymentAccounts(paymentAccounts.filter((_: R, accountIndex: number) => accountIndex !== index));
+                    offerUndo("حساب بانکی حذف شد", () =>
+                      setData((current: R) => {
+                        const accounts = getPaymentAccounts(current.settings);
+                        if (accounts.some((item: R) => String(item.id) === String(deletedAccount.id)))
+                          return current;
+                        accounts.splice(Math.max(0, Math.min(index, accounts.length)), 0, deletedAccount);
+                        return { ...current, settings: withPaymentAccounts(current.settings, accounts) };
+                      }),
+                    );
+                    setMsg("حساب بانکی حذف شد؛ تا ۳۰ ثانیه امکان بازگردانی دارید");
+                  }}>حذف حساب</button></div>
                   <label>بانک<input value={account.bank || ""} onChange={(event) => updatePaymentAccount(index, "bank", event.target.value)} /></label>
                   <label>صاحب حساب<input value={account.accountHolder || ""} onChange={(event) => updatePaymentAccount(index, "accountHolder", event.target.value)} /></label>
                   <label>شماره کارت<input dir="ltr" inputMode="numeric" value={account.card || ""} onChange={(event) => updatePaymentAccount(index, "card", event.target.value)} /></label>
@@ -3344,10 +3560,12 @@ export default function CoffeeApp() {
               );
               if (phrase !== "پاک کردن همه داده‌ها")
                 return setMsg("پاک‌سازی لغو شد؛ عبارت تأیید درست وارد نشد");
+              const deletedSnapshot = structuredClone(data);
               downloadBackup(data, "pre-clear");
               setData({ ...structuredClone(defaults), settings: data.settings });
               resetForm();
-              setMsg("داده‌های عملیاتی پاک شد؛ بکاپ قبل از حذف دانلود شده است");
+              offerUndo("همه داده‌های عملیاتی پاک شد", () => setData(deletedSnapshot));
+              setMsg("داده‌های عملیاتی پاک شد؛ بکاپ دانلود شده و تا ۳۰ ثانیه امکان بازگردانی دارید");
             }}
           >
             پاک‌کردن داده‌های عملیاتی

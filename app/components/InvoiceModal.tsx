@@ -111,6 +111,9 @@ export default function InvoiceModal({
     return { ...item, pricePerKg, productTotal };
   });
   const productTotal = Math.max(items.reduce((sum: number, item: Row) => sum + Number(item.productTotal || 0), 0), 0),
+    customerShipping = invoice.shippingPayer === "با مشتری" ? Math.max(Number(invoice.shippingCost) || 0, 0) : 0,
+    listTotal = Math.max(Number(invoice.listTotal) || productTotal + customerShipping, 0),
+    discountAmount = Math.max(Number(invoice.discountAmount) || listTotal - total, 0),
     prior = Math.max(Number(previousBalance) || 0, 0),
     payable = Math.max(Number(totalPayable ?? prior + remaining) || 0, 0),
     paymentAccounts = getPaymentAccounts(settings)
@@ -337,6 +340,12 @@ export default function InvoiceModal({
                 <b>{moneyThousand(invoice.shippingCost)} هزار تومان</b>
               </div>
             )}
+            {discountAmount > 0 && (
+              <div className="invoice-discount">
+                <span>تخفیف</span>
+                <b>− {moneyThousand(discountAmount)} هزار تومان</b>
+              </div>
+            )}
             <div className="invoice-total">
               <span>جمع نهایی</span>
               <strong>{moneyThousand(total)} هزار تومان</strong>
@@ -358,6 +367,13 @@ export default function InvoiceModal({
               <strong>{moneyThousand(payable)} هزار تومان</strong>
             </div>
           </section>
+
+          {String(invoice.invoiceNote || "").trim() && (
+            <section className="invoice-note" aria-label="یادداشت فاکتور">
+              <span>یادداشت فاکتور</span>
+              <p>{String(invoice.invoiceNote).trim()}</p>
+            </section>
+          )}
 
           {paymentAccounts.length > 0 && (
             <section className="invoice-bank" aria-label="اطلاعات پرداخت">

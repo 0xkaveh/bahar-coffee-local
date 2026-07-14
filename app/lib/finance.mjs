@@ -321,18 +321,24 @@ export function reconstructProductStock(data, productOrName) {
 /** Returns normalized invoice lines while keeping legacy single-product invoices readable. */
 export function getSaleItems(sale) {
   if (Array.isArray(sale?.items) && sale.items.length)
-    return sale.items.map((item, index) => ({
-      id: item.id ?? `${sale.id ?? "sale"}-item-${index}`,
-      product: item.product || item.productName || "",
-      roastLevel: item.roastLevel || sale.roastLevel || "",
-      kg: Math.max(n(item.kg), 0),
-      pricePerKg: Math.max(n(item.pricePerKg), 0),
-      productTotal: Math.max(
+    return sale.items.map((item, index) => {
+      const productTotal = Math.max(
         n(item.productTotal) || (n(item.kg) * n(item.pricePerKg)) / 1e6,
         0,
-      ),
-      cogsTotal: item.cogsTotal == null ? null : Math.max(n(item.cogsTotal), 0),
-    }));
+      );
+      return {
+        id: item.id ?? `${sale.id ?? "sale"}-item-${index}`,
+        product: item.product || item.productName || "",
+        roastLevel: item.roastLevel || sale.roastLevel || "",
+        kg: Math.max(n(item.kg), 0),
+        pricePerKg: Math.max(n(item.pricePerKg), 0),
+        productTotal,
+        netProductTotal: item.netProductTotal == null
+          ? productTotal
+          : Math.max(n(item.netProductTotal), 0),
+        cogsTotal: item.cogsTotal == null ? null : Math.max(n(item.cogsTotal), 0),
+      };
+    });
   if (!sale?.product && !(n(sale?.kg) > 0)) return [];
   return [{
     id: `${sale?.id ?? "legacy"}-item-0`,
@@ -341,6 +347,10 @@ export function getSaleItems(sale) {
     kg: Math.max(n(sale?.kg), 0),
     pricePerKg: Math.max(n(sale?.pricePerKg), 0),
     productTotal: Math.max(n(sale?.productTotal), 0),
+    netProductTotal: Math.max(
+      sale?.netProductTotal == null ? n(sale?.productTotal) : n(sale.netProductTotal),
+      0,
+    ),
     cogsTotal: sale?.cogsTotal == null ? null : Math.max(n(sale.cogsTotal), 0),
   }];
 }
@@ -519,16 +529,29 @@ export function snapshotLegacySales(data) {
         sale.shippingPayer === "با مشتری" ? Math.max(n(sale.shippingCost), 0) : 0,
       productTotal = items.reduce((sum, item) => sum + item.productTotal, 0),
       cogsTotal = items.reduce((sum, item) => sum + n(item.cogsTotal), 0),
-      total = productTotal + shippingInTotal;
+      listTotal = productTotal + shippingInTotal,
+      hasExplicitFinalTotal = sale.listTotal != null || sale.discountAmount != null,
+      total = hasExplicitFinalTotal
+        ? Math.min(Math.max(n(sale.total), 0), listTotal)
+        : listTotal,
+      discountAmount = Math.max(listTotal - total, 0),
+      netProductBudget = Math.max(total - shippingInTotal, 0),
+      netRatio = productTotal > 0 ? Math.min(netProductBudget / productTotal, 1) : 0,
+      pricedItems = items.map((item) => ({
+        ...item,
+        netProductTotal: item.productTotal * netRatio,
+      }));
     return {
       ...sale,
-      items,
+      items: pricedItems,
       kg,
-      product: items.length === 1 ? items[0].product : `${items.length} قلم محصول`,
-      roastLevel: items.length === 1 ? items[0].roastLevel : "ترکیبی",
-      pricePerKg: items.length === 1 ? items[0].pricePerKg : 0,
+      product: pricedItems.length === 1 ? pricedItems[0].product : `${pricedItems.length} قلم محصول`,
+      roastLevel: pricedItems.length === 1 ? pricedItems[0].roastLevel : "ترکیبی",
+      pricePerKg: pricedItems.length === 1 ? pricedItems[0].pricePerKg : 0,
       productTotal,
       cogsTotal,
+      listTotal,
+      discountAmount,
       total,
     };
   });

@@ -81,6 +81,31 @@ test("normalizes multi-product invoices and deducts each line from the correct s
   close(reconstructProductStock({ ...data, sales: [sale] }, "B").currentKg, 26);
 });
 
+test("preserves invoice discounts as final revenue while retaining list-price lines", () => {
+  const data = {
+    products: [], purchases: [], mixes: [], receipts: [], checks: [], expenses: [],
+    settings: { partner: 5, split: 50 },
+    sales: [{
+      id: "discounted", date: "2026-07-14", customer: "C",
+      shippingPayer: "با مشتری", shippingCost: 1,
+      listTotal: 12, discountAmount: 2, total: 10,
+      invoiceNote: "تخفیف همکاری",
+      items: [
+        { product: "A", kg: 3, pricePerKg: 1_000_000, productTotal: 3, cogsTotal: 1 },
+        { product: "B", kg: 4, pricePerKg: 2_000_000, productTotal: 8, cogsTotal: 3 },
+      ],
+    }],
+  };
+  const [sale] = snapshotLegacySales(data), items = getSaleItems(sale);
+  close(sale.productTotal, 11);
+  close(sale.listTotal, 12);
+  close(sale.discountAmount, 2);
+  close(sale.total, 10);
+  close(items.reduce((sum, item) => sum + item.netProductTotal, 0), 9);
+  assert.equal(sale.invoiceNote, "تخفیف همکاری");
+  close(calculateFinancials({ ...data, sales: [sale] }).revenue, 10);
+});
+
 test("reconciles the agreed Bahar Coffee scenario", () => {
   const data = {
     products: [], purchases: [],

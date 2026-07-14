@@ -73,6 +73,11 @@ test("keeps desktop persistence sandboxed and private data out of source", async
   assert.match(coffeeApp, /همه مبالغ به هزار تومان/);
   assert.match(invoiceModal, /getPaymentAccounts/);
   assert.match(invoiceModal, /یکی از حساب‌های زیر/);
+  assert.match(invoiceModal, /invoice\.discountAmount/);
+  assert.match(invoiceModal, /invoice\.invoiceNote/);
+  assert.match(coffeeApp, /مبلغ نهایی قابل پرداخت پس از تخفیف/);
+  assert.match(coffeeApp, /undoAction/);
+  assert.match(coffeeApp, /تا ۳۰ ثانیه امکان بازگردانی دارید/);
   assert.doesNotMatch([coffeeApp, invoiceModal, analytics].join("\n"), /میلیون تومان|م\.ت/);
   assert.match(coffeeApp, /aria-sort=/);
   assert.match(coffeeApp, /sortSupplierRows/);

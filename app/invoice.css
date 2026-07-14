@@ -437,6 +437,10 @@
   color: #a14e40;
 }
 
+.invoice-summary .invoice-discount b {
+  color: #547459;
+}
+
 .invoice-summary .invoice-payable {
   margin-top: 5px;
   padding: 12px;
@@ -456,6 +460,27 @@
   border: 1px solid #dec8a6;
   border-radius: 10px;
   background: #fffaf1;
+}
+
+.invoice-note {
+  margin: 0 0 16px;
+  padding: 13px 15px;
+  border-right: 4px solid #bd8d49;
+  border-radius: 9px;
+  background: #fffaf1;
+}
+
+.invoice-note span {
+  color: #7d7068;
+  font-size: 10px;
+}
+
+.invoice-note p {
+  margin: 6px 0 0;
+  color: #513327;
+  font-size: 11px;
+  line-height: 1.9;
+  white-space: pre-wrap;
 }
 
 .invoice-bank > header {
@@ -661,6 +686,7 @@
   }
 
   .invoice-summary,
+  .invoice-note,
   .invoice-bank,
   .invoice-bank-account {
     break-inside: avoid;
