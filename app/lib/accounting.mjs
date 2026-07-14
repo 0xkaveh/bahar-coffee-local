@@ -126,6 +126,11 @@ export function buildCustomerLedger(data, { asOf } = {}) {
         date,
         index,
         source: "receipt",
+        saleId: receipt.saleId ?? receipt.invoiceId ?? null,
+        method: receipt.method || "",
+        paymentAccountId: receipt.paymentAccountId ?? null,
+        trackingRef: receipt.trackingRef || receipt.reference || "",
+        note: receipt.note || "",
       },
       "receipt",
     );
@@ -148,6 +153,11 @@ export function buildCustomerLedger(data, { asOf } = {}) {
           date: clearedDate,
           index,
           source: "check",
+          saleId: check.saleId ?? check.invoiceId ?? null,
+          method: "چک وصول‌شده",
+          paymentAccountId: check.paymentAccountId ?? null,
+          trackingRef: check.trackingRef || check.checkNumber || "",
+          note: check.note || "",
         },
         "check",
       );
@@ -165,6 +175,7 @@ export function buildCustomerLedger(data, { asOf } = {}) {
           dueDate: check.due || "",
           index,
           source: "check",
+          saleId: check.saleId ?? check.invoiceId ?? null,
         },
         "pending-check",
       );
@@ -177,22 +188,35 @@ export function buildCustomerLedger(data, { asOf } = {}) {
   const creditByCustomer = new Map();
   for (const event of clearedEvents) {
     let remaining = event.amount;
-    for (const invoice of invoices) {
-      if (remaining <= 0) break;
-      if (invoice.customerKey !== event.customerKey) continue;
-      const open = Math.max(invoice.total - invoice.paid, 0);
-      const allocated = Math.min(open, remaining);
+    const allocate = (invoice) => {
+      if (remaining <= 0 || invoice.customerKey !== event.customerKey) return;
+      const open = Math.max(invoice.total - invoice.paid, 0),
+        allocated = Math.min(open, remaining);
       invoice.paid += allocated;
       if (allocated > 0) {
         invoice.allocations.push({
           eventId: event.id,
           date: event.date,
           source: event.source,
+          method: event.method,
+          paymentAccountId: event.paymentAccountId,
+          trackingRef: event.trackingRef,
+          note: event.note,
           amount: allocated,
         });
         if (invoice.paid >= invoice.total - 1e-9) invoice.paidAt = event.date || null;
       }
       remaining -= allocated;
+    };
+    if (event.saleId != null) {
+      const target = invoices.find((invoice) =>
+        String(invoice.saleId) === String(event.saleId) && invoice.customerKey === event.customerKey,
+      );
+      if (target) allocate(target);
+    }
+    for (const invoice of invoices) {
+      if (remaining <= 0) break;
+      allocate(invoice);
     }
     if (remaining > 0)
       creditByCustomer.set(
@@ -204,16 +228,25 @@ export function buildCustomerLedger(data, { asOf } = {}) {
   const pendingUnusedByCustomer = new Map();
   for (const event of pendingEvents) {
     let remaining = event.amount;
-    for (const invoice of invoices) {
-      if (remaining <= 0) break;
-      if (invoice.customerKey !== event.customerKey) continue;
+    const cover = (invoice) => {
+      if (remaining <= 0 || invoice.customerKey !== event.customerKey) return;
       const uncovered = Math.max(
-        invoice.total - invoice.paid - invoice.pendingCoverage,
-        0,
-      );
-      const allocated = Math.min(uncovered, remaining);
+          invoice.total - invoice.paid - invoice.pendingCoverage,
+          0,
+        ),
+        allocated = Math.min(uncovered, remaining);
       invoice.pendingCoverage += allocated;
       remaining -= allocated;
+    };
+    if (event.saleId != null) {
+      const target = invoices.find((invoice) =>
+        String(invoice.saleId) === String(event.saleId) && invoice.customerKey === event.customerKey,
+      );
+      if (target) cover(target);
+    }
+    for (const invoice of invoices) {
+      if (remaining <= 0) break;
+      cover(invoice);
     }
     if (remaining > 0)
       pendingUnusedByCustomer.set(

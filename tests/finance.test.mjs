@@ -159,6 +159,22 @@ test("does not let one customer's credit hide another customer's receivable", ()
   close(result.customerLedger.byCustomer["name:b"].debt, 100);
 });
 
+test("honors a receipt's linked invoice before FIFO allocation", () => {
+  const result = calculateFinancials({
+    products: [], purchases: [], checks: [], expenses: [],
+    sales: [
+      { id: "old", date: "2026-01-01", customer: "A", total: 100, cogsTotal: 30 },
+      { id: "target", date: "2026-01-02", customer: "A", total: 100, cogsTotal: 40 },
+    ],
+    receipts: [{ id: "r1", date: "2026-01-03", customer: "A", saleId: "target", amount: 100, method: "بانک" }],
+    settings: { partner: 0, split: 50 },
+  });
+
+  assert.deepEqual(result.settledSaleIds, ["target"]);
+  close(result.customerLedger.invoices.find((invoice) => invoice.saleId === "old").open, 100);
+  close(result.customerLedger.invoices.find((invoice) => invoice.saleId === "target").open, 0);
+});
+
 test("does not apply a period receipt for old debt to a newer period invoice", () => {
   const data = {
     products: [], purchases: [], checks: [], expenses: [],

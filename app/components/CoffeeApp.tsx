@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Analytics, { estimateCogsPerKg } from "./Analytics";
 import JalaliDateInput, { toFaDate } from "./JalaliDateInput";
 import MoneyInput from "./MoneyInput";
-import InvoiceModal from "./InvoiceModal";
+import InvoiceModal, { getInvoiceNumber } from "./InvoiceModal";
 import { toGregorian, toJalaali } from "jalaali-js";
 import { BAHAR_WORKSPACE_ID, supabase } from "../lib/supabase";
 import {
@@ -32,6 +32,13 @@ import {
   isValidIranianIban,
   withPaymentAccounts,
 } from "../lib/payment-accounts.mjs";
+import {
+  buildPaymentLedger,
+  CASH_DESTINATION_ID,
+  getPaymentDestinations,
+  isCashPaymentMethod,
+  UNASSIGNED_DESTINATION_ID,
+} from "../lib/payments.mjs";
 type R = Record<string, any>;
 const beans = [
   "روبوستا ویتنام",
@@ -288,6 +295,7 @@ const nav = [
   "مطالبات و بدهکاران",
   "فروش و فاکتورها",
   "دریافت‌ها",
+  "گردش حساب‌ها",
   "چک‌ها",
   "هزینه‌ها",
   "برداشت شرکا",
@@ -351,7 +359,14 @@ export default function CoffeeApp() {
     [supplierSort, setSupplierSort] = useState<{
       key: string;
       direction: "asc" | "desc";
-    }>({ key: "name", direction: "asc" });
+    }>({ key: "name", direction: "asc" }),
+    [paymentLedgerFilter, setPaymentLedgerFilter] = useState<R>({
+      destination: "all",
+      method: "all",
+      customer: "all",
+      from: "",
+      to: "",
+    });
   const [settlementForm, setSettlementForm] = useState<R>(() => ({
       paymentDate: localIsoDate(),
       amount: "",
@@ -1078,6 +1093,13 @@ export default function CoffeeApp() {
             remainingAmount={selectedInvoiceLedger?.open ?? selectedInvoice.total}
             previousBalance={selectedInvoiceOtherBalance}
             totalPayable={selectedInvoiceCustomerLedger?.debt ?? selectedInvoiceLedger?.open ?? selectedInvoice.total}
+            paymentAllocations={(selectedInvoiceLedger?.allocations || []).map((allocation: R) => ({
+              ...allocation,
+              paymentAccountLabel:
+                getPaymentDestinations(data.settings).find(
+                  (destination: R) => String(destination.id) === String(allocation.paymentAccountId),
+                )?.label || "تعیین‌نشده / سوابق قدیمی",
+            }))}
             onClose={() => setSelectedInvoice(null)}
           />
         )}
@@ -1718,7 +1740,22 @@ export default function CoffeeApp() {
                 toFaDate(x.date).slice(0, 4) === toFaDate(nowIso).slice(0, 4),
             ),
           ],
-        ];
+        ],
+        paymentDestinations = getPaymentDestinations(data.settings),
+        bankDestinations = paymentDestinations.filter((destination: R) => destination.type === "bank"),
+        receiptMethod = form.method || "کارت به کارت",
+        receiptCustomer = form.customer || data.customers[0]?.name || "",
+        receiptInvoices = data.sales
+          .filter((sale: R) => sale.customer === receiptCustomer)
+          .sort((a: R, b: R) => String(b.date || "").localeCompare(String(a.date || ""))),
+        selectedReceiptInvoice = receiptInvoices.find((sale: R) => String(sale.id) === String(form.saleId || "")),
+        selectedReceiptLedger = selectedReceiptInvoice
+          ? customerLedger.invoices.find((invoice: R) => String(invoice.saleId) === String(selectedReceiptInvoice.id))
+          : null,
+        selectedPaymentAccountId = isCashPaymentMethod(receiptMethod)
+          ? CASH_DESTINATION_ID
+          : String(form.paymentAccountId ?? (editing?.collection === "receipts" ? "" : bankDestinations[0]?.id || "")),
+        destinationById = new Map(paymentDestinations.map((destination: R) => [String(destination.id), destination]));
       return (
         <>
           <div className="receipt-kpis">
@@ -1741,37 +1778,99 @@ export default function CoffeeApp() {
                   "مشتری",
                   data.customers.map((x: R) => x.name),
                 )}
+                <label>
+                  فاکتور مرتبط
+                  <select
+                    value={form.saleId || ""}
+                    onChange={(event) => setForm({ ...form, saleId: event.target.value })}
+                  >
+                    <option value="">تخصیص خودکار به قدیمی‌ترین بدهی</option>
+                    {receiptInvoices.map((sale: R) => {
+                      const ledgerInvoice = customerLedger.invoices.find((invoice: R) => String(invoice.saleId) === String(sale.id));
+                      return <option key={sale.id} value={String(sale.id)}>{getInvoiceNumber(sale)} · {toFaDate(sale.date)} · مانده {moneyThousandLabel(ledgerInvoice?.open ?? sale.total)}</option>;
+                    })}
+                  </select>
+                </label>
                 {inp("amount", "مبلغ", "money-million")}
-                {sel("method", "روش", ["کارت به کارت", "نقدی"])}
+                {selectedReceiptLedger?.open > 0 && (
+                  <button
+                    type="button"
+                    className="fill-balance"
+                    onClick={() => setForm({ ...form, amount: selectedReceiptLedger.open })}
+                  >ثبت کل مانده: {moneyThousandLabel(selectedReceiptLedger.open)}</button>
+                )}
+                {sel("method", "روش", ["کارت به کارت", "انتقال بانکی / شبا", "دستگاه کارتخوان", "درگاه پرداخت", "نقدی", "سایر"])}
+                <label>
+                  حساب مقصد
+                  <select
+                    value={selectedPaymentAccountId}
+                    disabled={isCashPaymentMethod(receiptMethod)}
+                    onChange={(event) => setForm({ ...form, paymentAccountId: event.target.value })}
+                  >
+                    {isCashPaymentMethod(receiptMethod)
+                      ? <option value={CASH_DESTINATION_ID}>صندوق نقدی</option>
+                      : <><option value="">انتخاب حساب واریز</option>{bankDestinations.map((destination: R) => <option key={destination.id} value={destination.id}>{destination.label}</option>)}</>}
+                  </select>
+                </label>
+                {inp("trackingRef", "کد پیگیری / مرجع (اختیاری)")}
+                <label className="full-field">توضیحات دریافت<textarea value={form.note || ""} onChange={(event) => setForm({ ...form, note: event.target.value })} placeholder="مثلاً واریز بابت تسویه بخشی از سفارش یا نام واریزکننده" /></label>
               </>
             }
             save={() => {
-              const customer = form.customer || data.customers[0]?.name;
+              const customer = form.customer || data.customers[0]?.name,
+                paymentAccountId = isCashPaymentMethod(receiptMethod)
+                  ? CASH_DESTINATION_ID
+                  : selectedPaymentAccountId;
               if (!isIsoDate(form.date) || !(+form.amount > 0) || !customer)
                 return setMsg("تاریخ معتبر، مبلغ مثبت و انتخاب مشتری الزامی است");
+              if (!isCashPaymentMethod(receiptMethod) && !bankDestinations.some((destination: R) => String(destination.id) === String(paymentAccountId)))
+                return setMsg("برای دریافت بانکی، حساب مقصد را مشخص کنید");
+              if (form.saleId && !receiptInvoices.some((sale: R) => String(sale.id) === String(form.saleId)))
+                return setMsg("فاکتور انتخاب‌شده متعلق به این مشتری نیست");
               add("receipts", {
                 date: form.date,
                 customer,
+                customerId: data.customers.find((row: R) => row.name === customer)?.id ?? null,
+                saleId: form.saleId || null,
                 amount: +form.amount,
-                method: form.method || "کارت به کارت",
+                method: receiptMethod,
+                paymentAccountId,
+                trackingRef: String(form.trackingRef || "").trim(),
+                note: String(form.note || "").trim(),
               });
             }}
-            heads={["تاریخ", "مشتری", "روش", "مبلغ", "عملیات"]}
+            heads={["تاریخ", "مشتری", "فاکتور", "حساب مقصد", "روش", "کد پیگیری", "مبلغ", "توضیحات", "عملیات"]}
             rows={data.receipts.map((x: R) => [
               toFaDate(x.date),
               x.customer,
+              x.saleId ? getInvoiceNumber(data.sales.find((sale: R) => String(sale.id) === String(x.saleId)) || { id: x.saleId, date: x.date }) : "خودکار / علی‌الحساب",
+              isCashPaymentMethod(x.method)
+                ? "صندوق نقدی"
+                : destinationById.get(String(x.paymentAccountId))?.label || "تعیین‌نشده",
               x.method,
+              x.trackingRef || "—",
               moneyThousandLabel(x.amount),
+              x.note || "—",
               rowActions("receipts", x),
             ])}
           />
         </>
       );
     }
-    if (page === "چک‌ها")
+    if (page === "گردش حساب‌ها") return PaymentAccountsLedger();
+    if (page === "چک‌ها") {
+      const paymentDestinations = getPaymentDestinations(data.settings),
+        bankDestinations = paymentDestinations.filter((destination: R) => destination.type === "bank"),
+        checkStatus = form.status || "نزد ما",
+        checkCustomer = form.customer || data.customers[0]?.name || "",
+        checkInvoices = data.sales
+          .filter((sale: R) => sale.customer === checkCustomer)
+          .sort((a: R, b: R) => String(b.date || "").localeCompare(String(a.date || ""))),
+        selectedCheckAccountId = String(form.paymentAccountId || ""),
+        destinationById = new Map(paymentDestinations.map((destination: R) => [String(destination.id), destination]));
       return (
         <Crud
-          title="چک دریافتی — وضعیت چک دریافت نقدی ایجاد نمی‌کند"
+          title="چک دریافتی — فقط چک وصول‌شده وارد گردش حساب می‌شود"
           editing={editing?.collection === "checks"}
           cancel={resetForm}
           fields={
@@ -1783,16 +1882,39 @@ export default function CoffeeApp() {
                 "مشتری",
                 data.customers.map((x: R) => x.name),
               )}
+              <label>
+                فاکتور مرتبط
+                <select value={form.saleId || ""} onChange={(event) => setForm({ ...form, saleId: event.target.value })}>
+                  <option value="">تخصیص خودکار به قدیمی‌ترین بدهی</option>
+                  {checkInvoices.map((sale: R) => {
+                    const ledgerInvoice = customerLedger.invoices.find((invoice: R) => String(invoice.saleId) === String(sale.id));
+                    return <option key={sale.id} value={String(sale.id)}>{getInvoiceNumber(sale)} · {toFaDate(sale.date)} · مانده {moneyThousandLabel(ledgerInvoice?.open ?? sale.total)}</option>;
+                  })}
+                </select>
+              </label>
               {inp("amount", "مبلغ", "money-million")}
+              {inp("checkNumber", "شماره چک / صیاد")}
+              {inp("issuerBank", "بانک صادرکننده (اختیاری)")}
               {sel("status", "وضعیت", ["نزد ما", "وصول‌شده", "برگشتی"])}
+              {checkStatus === "وصول‌شده" && (
+                <>
+                  {inp("clearedDate", "تاریخ وصول", "date")}
+                  <label>
+                    حساب مقصد وصول
+                    <select value={selectedCheckAccountId} onChange={(event) => setForm({ ...form, paymentAccountId: event.target.value })}>
+                      <option value="">انتخاب حساب واریز</option>
+                      {bankDestinations.map((destination: R) => <option key={destination.id} value={destination.id}>{destination.label}</option>)}
+                    </select>
+                  </label>
+                </>
+              )}
+              <label className="full-field">توضیحات چک<textarea value={form.note || ""} onChange={(event) => setForm({ ...form, note: event.target.value })} placeholder="مثلاً بابت کدام سفارش، نام صاحب چک یا توضیح پیگیری" /></label>
             </>
           }
           save={() => {
             const customer = form.customer || data.customers[0]?.name,
               status = form.status || "نزد ما",
-              existingCheck = editing?.collection === "checks"
-                ? data.checks.find((row: R) => String(row.id) === editing.id)
-                : null;
+              customerRow = data.customers.find((row: R) => row.name === customer);
             if (
               !isIsoDate(form.receivedDate) ||
               !isIsoDate(form.due) ||
@@ -1802,22 +1924,32 @@ export default function CoffeeApp() {
               return setMsg(
                 "تاریخ معتبر دریافت و سررسید، مبلغ مثبت و انتخاب مشتری الزامی است",
               );
+            if (form.saleId && !checkInvoices.some((sale: R) => String(sale.id) === String(form.saleId)))
+              return setMsg("فاکتور انتخاب‌شده متعلق به این مشتری نیست");
+            if (status === "وصول‌شده" && (!isIsoDate(form.clearedDate) || !bankDestinations.some((destination: R) => String(destination.id) === selectedCheckAccountId)))
+              return setMsg("برای چک وصول‌شده، تاریخ وصول و حساب مقصد را مشخص کنید");
             add("checks", {
               receivedDate: form.receivedDate,
               due: form.due,
               customer,
+              customerId: customerRow?.id ?? null,
+              saleId: form.saleId || null,
               amount: +form.amount,
+              checkNumber: String(form.checkNumber || "").trim(),
+              trackingRef: String(form.checkNumber || "").trim(),
+              issuerBank: String(form.issuerBank || "").trim(),
+              note: String(form.note || "").trim(),
               status,
-              clearedDate:
-                status === "وصول‌شده"
-                  ? existingCheck?.clearedDate || localIsoDate()
-                  : "",
+              clearedDate: status === "وصول‌شده" ? form.clearedDate : "",
+              paymentAccountId: status === "وصول‌شده" ? selectedCheckAccountId : null,
             });
           }}
-          heads={["دریافت", "مشتری", "مبلغ", "سررسید", "وضعیت", "عملیات"]}
+          heads={["دریافت", "مشتری", "فاکتور", "شماره چک", "مبلغ", "سررسید", "وضعیت", "حساب وصول", "عملیات"]}
           rows={data.checks.map((x: R) => [
             toFaDate(x.receivedDate),
             x.customer,
+            x.saleId ? getInvoiceNumber(data.sales.find((sale: R) => String(sale.id) === String(x.saleId)) || { id: x.saleId, date: x.receivedDate }) : "خودکار / علی‌الحساب",
+            x.checkNumber || x.trackingRef || "—",
             moneyThousandLabel(x.amount),
             toFaDate(x.due),
             <select
@@ -1825,6 +1957,15 @@ export default function CoffeeApp() {
               value={x.status}
               onChange={(e) => {
                 const status = e.target.value;
+                if (status === "وصول‌شده" && !x.paymentAccountId) {
+                  startEdit("checks", x, {
+                    ...x,
+                    status,
+                    clearedDate: x.clearedDate || localIsoDate(),
+                  });
+                  setMsg("برای ثبت وصول، حساب مقصد را انتخاب و تغییرات را ذخیره کنید");
+                  return;
+                }
                 setData({
                   ...data,
                   checks: data.checks.map((check: R) =>
@@ -1846,10 +1987,14 @@ export default function CoffeeApp() {
               <option>وصول‌شده</option>
               <option>برگشتی</option>
             </select>,
+            String(x.status || "").replace(/\u200c/g, "") === "وصولشده"
+              ? destinationById.get(String(x.paymentAccountId))?.label || "نیازمند تعیین حساب"
+              : "—",
             rowActions("checks", x, x, "این چک حذف شود؟ مانده مشتری و گزارش وصول تغییر می‌کند."),
           ])}
         />
       );
+    }
     if (page === "هزینه‌ها") {
       const categories: R = {
           [EXPENSE_CATEGORIES.WORKSHOP]: "هزینه‌های کارگاه",
@@ -3109,6 +3254,85 @@ export default function CoffeeApp() {
       </>
     );
   }
+  function PaymentAccountsLedger() {
+    const allLedger = buildPaymentLedger(data),
+      monthLedger = buildPaymentLedger(data, expenseSummary.bounds.month),
+      rangedLedger = buildPaymentLedger(data, {
+        from: paymentLedgerFilter.from || undefined,
+        to: paymentLedgerFilter.to || undefined,
+      }),
+      visibleRows = rangedLedger.rows.filter((row: R) =>
+        (paymentLedgerFilter.destination === "all" || row.paymentAccountId === paymentLedgerFilter.destination) &&
+        (paymentLedgerFilter.method === "all" || row.method === paymentLedgerFilter.method) &&
+        (paymentLedgerFilter.customer === "all" || row.customer === paymentLedgerFilter.customer),
+      ),
+      accountCards = allLedger.destinations.filter((destination: R) => destination.type !== "unassigned"),
+      methods = [...new Set(allLedger.rows.map((row: R) => row.method))],
+      customers = [...new Set(allLedger.rows.map((row: R) => row.customer))],
+      saleById = new Map(data.sales.map((sale: R) => [String(sale.id), sale]));
+    return (
+      <>
+        <div className="analytics-head account-ledger-head">
+          <div>
+            <span className="section-kicker">مرکز تطبیق دریافت‌ها</span>
+            <h2>گردش حساب‌ها و صندوق</h2>
+            <p>جمع و ریز هر واریزی بر اساس حساب مقصد، مشتری، فاکتور، روش و کد پیگیری.</p>
+          </div>
+          <button type="button" onClick={() => { resetForm(); setPage("دریافت‌ها"); }}>＋ ثبت دریافت جدید</button>
+        </div>
+
+        <div className="debt-kpis payment-ledger-kpis">
+          <KpiCard label="کل دریافت ثبت‌شده" value={moneyThousandLabel(allLedger.total)} />
+          <KpiCard label="واریز به حساب‌های بانکی" value={moneyThousandLabel(allLedger.totalBank)} tone="success" />
+          <KpiCard label="دریافت نقدی" value={moneyThousandLabel(allLedger.totalCash)} />
+          <KpiCard label="نیازمند تعیین حساب" value={moneyThousandLabel(allLedger.totalUnassigned)} tone={allLedger.totalUnassigned > 0 ? "warning" : "success"} />
+        </div>
+
+        {allLedger.totalUnassigned > 0 && (
+          <div className="debt-reminder" role="status">
+            <b>نیاز به تکمیل</b>
+            <span>بعضی دریافت‌های قدیمی یا چک‌های وصول‌شده حساب مقصد ندارند. از جدول پایین روی «تکمیل» بزنید.</span>
+          </div>
+        )}
+
+        <div className="payment-account-grid">
+          {accountCards.map((destination: R) => {
+            const lifetime = allLedger.totalsByDestination[destination.id],
+              month = monthLedger.totalsByDestination[destination.id];
+            return (
+              <article key={destination.id} className={`payment-account-summary ${destination.type}`}>
+                <span>{destination.type === "cash" ? "صندوق" : "حساب مقصد"}</span>
+                <h3>{destination.label}</h3>
+                <strong>{moneyThousandLabel(lifetime?.amount || 0)}</strong>
+                <p>ماه جاری: <b>{moneyThousandLabel(month?.amount || 0)}</b></p>
+                <small>{f(lifetime?.count || 0)} تراکنش · آخرین واریز {lifetime?.lastDate ? toFaDate(lifetime.lastDate) : "—"}</small>
+              </article>
+            );
+          })}
+        </div>
+
+        <div className="card payment-ledger-filters">
+          <label>حساب مقصد<select value={paymentLedgerFilter.destination} onChange={(event) => setPaymentLedgerFilter({ ...paymentLedgerFilter, destination: event.target.value })}><option value="all">همه حساب‌ها و صندوق</option>{allLedger.destinations.map((destination: R) => <option key={destination.id} value={destination.id}>{destination.label}</option>)}</select></label>
+          <label>روش پرداخت<select value={paymentLedgerFilter.method} onChange={(event) => setPaymentLedgerFilter({ ...paymentLedgerFilter, method: event.target.value })}><option value="all">همه روش‌ها</option>{methods.map((method: any) => <option key={method}>{method}</option>)}</select></label>
+          <label>مشتری<select value={paymentLedgerFilter.customer} onChange={(event) => setPaymentLedgerFilter({ ...paymentLedgerFilter, customer: event.target.value })}><option value="all">همه مشتریان</option>{customers.map((customer: any) => <option key={customer}>{customer}</option>)}</select></label>
+          <JalaliDateInput label="از تاریخ" value={paymentLedgerFilter.from || ""} onChange={(value) => setPaymentLedgerFilter({ ...paymentLedgerFilter, from: value })} />
+          <JalaliDateInput label="تا تاریخ" value={paymentLedgerFilter.to || ""} onChange={(value) => setPaymentLedgerFilter({ ...paymentLedgerFilter, to: value })} />
+          <button type="button" className="secondary" onClick={() => setPaymentLedgerFilter({ destination: "all", method: "all", customer: "all", from: "", to: "" })}>پاک‌کردن فیلترها</button>
+        </div>
+
+        <div className="card table">
+          <div className="table-heading"><h2>ریز واریزی‌ها</h2><p>{f(visibleRows.length)} تراکنش · جمع فیلترشده {moneyThousandLabel(visibleRows.reduce((sum: number, row: R) => sum + row.amount, 0))}</p></div>
+          <div className="scroll"><table><thead><tr><th>تاریخ</th><th>واریزکننده / مشتری</th><th>فاکتور</th><th>حساب مقصد</th><th>روش</th><th>کد پیگیری</th><th>مبلغ</th><th>توضیحات</th><th>عملیات</th></tr></thead><tbody>
+            {visibleRows.length ? visibleRows.map((row: R) => {
+              const sale = row.saleId != null ? saleById.get(String(row.saleId)) : null;
+              return <tr key={`${row.source}-${row.id}`}><td>{toFaDate(row.date)}</td><td>{row.customer}</td><td>{sale ? getInvoiceNumber(sale) : row.saleId ? `فاکتور ${row.saleId}` : "علی‌الحساب / خودکار"}</td><td>{row.paymentAccountLabel}</td><td>{row.method}</td><td>{row.trackingRef || "—"}</td><td>{moneyThousandLabel(row.amount)}</td><td>{row.note || "—"}</td><td><button type="button" className="link" onClick={() => { startEdit(row.source === "receipt" ? "receipts" : "checks", row.raw, row.raw); setPage(row.source === "receipt" ? "دریافت‌ها" : "چک‌ها"); }}>{row.paymentAccountId === UNASSIGNED_DESTINATION_ID ? "تکمیل" : "ویرایش"}</button></td></tr>;
+            }) : <tr><td className="empty-row" colSpan={9}>تراکنشی مطابق فیلترها پیدا نشد.</td></tr>}
+          </tbody></table></div>
+        </div>
+      </>
+    );
+  }
+
   function Sales() {
     const editingSale =
         editing?.collection === "sales"

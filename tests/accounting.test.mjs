@@ -56,6 +56,29 @@ test("allocates partial receipts FIFO across only the same customer's invoices",
   close(ledger.byCustomer["id:b"].debt, 70);
 });
 
+test("allocates a linked receipt to its invoice first and carries only surplus to older debt", () => {
+  const ledger = buildCustomerLedger({
+    sales: [
+      { id: "old", date: "2026-07-01", customerId: "a", customer: "A", total: 100 },
+      { id: "target", date: "2026-07-02", customerId: "a", customer: "A", total: 100 },
+    ],
+    receipts: [{
+      id: "r-target", date: "2026-07-03", customerId: "a", customer: "A",
+      saleId: "target", amount: 120, method: "کارت به کارت",
+      paymentAccountId: "account-2", trackingRef: "ref-42", note: "تسویه فاکتور دوم",
+    }],
+    checks: [],
+  });
+  const oldInvoice = ledger.invoices.find((invoice) => invoice.saleId === "old"),
+    targetInvoice = ledger.invoices.find((invoice) => invoice.saleId === "target");
+
+  close(targetInvoice.paid, 100);
+  close(oldInvoice.paid, 20);
+  assert.equal(targetInvoice.allocations[0].paymentAccountId, "account-2");
+  assert.equal(targetInvoice.allocations[0].trackingRef, "ref-42");
+  assert.equal(targetInvoice.allocations[0].note, "تسویه فاکتور دوم");
+});
+
 test("pending checks cover debt without paying it and cleared checks pay exactly once", () => {
   const base = {
     sales: [{ id: 1, date: "2026-07-01", customer: "A", total: 100 }],

@@ -21,6 +21,7 @@ type InvoiceModalProps = {
   remainingAmount?: number;
   previousBalance?: number;
   totalPayable?: number;
+  paymentAllocations?: Row[];
   onClose: () => void;
 };
 
@@ -71,6 +72,7 @@ export default function InvoiceModal({
   remainingAmount,
   previousBalance = 0,
   totalPayable,
+  paymentAllocations = [],
   onClose,
 }: InvoiceModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -367,6 +369,27 @@ export default function InvoiceModal({
               <strong>{moneyThousand(payable)} هزار تومان</strong>
             </div>
           </section>
+
+          {paymentAllocations.length > 0 && (
+            <section className="invoice-payments" aria-label="سابقه پرداخت‌های این فاکتور">
+              <header>
+                <span>پرداخت‌های این فاکتور</span>
+                <strong>{moneyThousand(paymentAllocations.reduce((sum: number, row: Row) => sum + Number(row.amount || 0), 0))} هزار تومان</strong>
+              </header>
+              <div className="invoice-payment-rows">
+                {paymentAllocations.map((payment: Row, index: number) => (
+                  <div key={`${payment.eventId || payment.date}-${index}`}>
+                    <span>{toFaDate(payment.date)}</span>
+                    <b>{payment.method || (payment.source === "check" ? "چک وصول‌شده" : "دریافت")}</b>
+                    <span>{payment.paymentAccountLabel || "تعیین‌نشده"}</span>
+                    <span dir="ltr">{payment.trackingRef || "—"}</span>
+                    <strong>{moneyThousand(payment.amount)} هزار تومان</strong>
+                    {payment.note && <small>{payment.note}</small>}
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
 
           {String(invoice.invoiceNote || "").trim() && (
             <section className="invoice-note" aria-label="یادداشت فاکتور">

@@ -1,6 +1,6 @@
 {
   "name": "bahar-coffee-local",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "حسابداری و انبارداری محلی کارگاه قهوه بحار",
   "author": "Bahar Coffee",
   "private": true,
@@ -12,7 +12,7 @@
     "dev": "vinext dev",
     "build": "vinext build",
     "start": "vinext start",
-    "test": "pnpm build && node --test tests/rendered-html.test.mjs tests/accounting.test.mjs tests/finance.test.mjs tests/payment-accounts.test.mjs tests/price-monitor.test.mjs",
+    "test": "pnpm build && node --test tests/rendered-html.test.mjs tests/accounting.test.mjs tests/finance.test.mjs tests/payment-accounts.test.mjs tests/payments.test.mjs tests/price-monitor.test.mjs",
     "test:finance": "node --test tests/accounting.test.mjs tests/finance.test.mjs",
     "lint": "eslint .",
     "db:generate": "drizzle-kit generate",

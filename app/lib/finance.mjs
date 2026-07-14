@@ -599,6 +599,7 @@ export function calculateFinancials(data, { from, to } = {}) {
         amount: Math.max(n(receipt.amount), 0),
         date: receipt.date,
         id: receipt.id,
+        saleId: receipt.saleId ?? receipt.invoiceId ?? null,
       });
     }
   }
@@ -610,6 +611,7 @@ export function calculateFinancials(data, { from, to } = {}) {
         amount: Math.max(n(check.amount), 0),
         date,
         id: check.id,
+        saleId: check.saleId ?? check.invoiceId ?? null,
       });
     }
   }
@@ -620,13 +622,22 @@ export function calculateFinancials(data, { from, to } = {}) {
 
   for (const event of clearedEvents) {
     let remaining = event.amount;
-    for (const sale of sales) {
-      if (remaining <= 0) break;
-      if (sale.customer !== event.customer) continue;
-      const open = Math.max(sale._revenue - sale._allocated, 0);
-      const allocated = Math.min(open, remaining);
+    const allocate = (sale) => {
+      if (remaining <= 0 || sale.customer !== event.customer) return;
+      const open = Math.max(sale._revenue - sale._allocated, 0),
+        allocated = Math.min(open, remaining);
       sale._allocated += allocated;
       remaining -= allocated;
+    };
+    if (event.saleId != null) {
+      const target = sales.find((sale) =>
+        String(sale.id) === String(event.saleId) && sale.customer === event.customer,
+      );
+      if (target) allocate(target);
+    }
+    for (const sale of sales) {
+      if (remaining <= 0) break;
+      allocate(sale);
     }
   }
 

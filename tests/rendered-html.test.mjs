@@ -27,7 +27,7 @@ test("server-renders the secure Bahar Coffee shell", async () => {
 });
 
 test("keeps desktop persistence sandboxed and private data out of source", async () => {
-  const [main, preload, desktopHtml, packageJson, gitignore, coffeeApp, invoiceModal, analytics, paymentAccounts, priceMonitor] =
+  const [main, preload, desktopHtml, packageJson, gitignore, coffeeApp, invoiceModal, analytics, paymentAccounts, payments, priceMonitor] =
     await Promise.all([
       readFile(new URL("../desktop/main.mjs", import.meta.url), "utf8"),
       readFile(new URL("../desktop/preload.cjs", import.meta.url), "utf8"),
@@ -38,6 +38,7 @@ test("keeps desktop persistence sandboxed and private data out of source", async
       readFile(new URL("../app/components/InvoiceModal.tsx", import.meta.url), "utf8"),
       readFile(new URL("../app/components/Analytics.tsx", import.meta.url), "utf8"),
       readFile(new URL("../app/lib/payment-accounts.mjs", import.meta.url), "utf8"),
+      readFile(new URL("../app/lib/payments.mjs", import.meta.url), "utf8"),
       readFile(new URL("../desktop/price-monitor.mjs", import.meta.url), "utf8"),
     ]);
 
@@ -75,7 +76,13 @@ test("keeps desktop persistence sandboxed and private data out of source", async
   assert.match(invoiceModal, /یکی از حساب‌های زیر/);
   assert.match(invoiceModal, /invoice\.discountAmount/);
   assert.match(invoiceModal, /invoice\.invoiceNote/);
+  assert.match(invoiceModal, /paymentAllocations/);
+  assert.match(invoiceModal, /پرداخت‌های این فاکتور/);
   assert.match(coffeeApp, /مبلغ نهایی قابل پرداخت پس از تخفیف/);
+  assert.match(coffeeApp, /گردش حساب‌ها/);
+  assert.match(coffeeApp, /paymentAccountId/);
+  assert.match(coffeeApp, /trackingRef/);
+  assert.match(payments, /buildPaymentLedger/);
   assert.match(coffeeApp, /undoAction/);
   assert.match(coffeeApp, /تا ۳۰ ثانیه امکان بازگردانی دارید/);
   assert.doesNotMatch([coffeeApp, invoiceModal, analytics].join("\n"), /میلیون تومان|م\.ت/);
@@ -87,7 +94,7 @@ test("keeps desktop persistence sandboxed and private data out of source", async
   assert.match(priceMonitor, /URL_NOT_ALLOWED/);
   assert.match(priceMonitor, /redirect:\s*"manual"/);
 
-  const source = [main, preload, desktopHtml, packageJson, coffeeApp, invoiceModal, paymentAccounts].join("\n");
+  const source = [main, preload, desktopHtml, packageJson, coffeeApp, invoiceModal, paymentAccounts, payments].join("\n");
   assert.doesNotMatch(source, /\b\d{4}\s+\d{4}\s+\d{4}\s+\d{4}\b/);
   assert.doesNotMatch(source, /\b\d{16}\b/);
   assert.doesNotMatch(source, /\bIR\d{24}\b/);

@@ -483,6 +483,37 @@
   white-space: pre-wrap;
 }
 
+.invoice-payments {
+  margin: 0 0 16px;
+  padding: 13px 15px;
+  border: 1px solid #d8c7ae;
+  border-radius: 10px;
+  background: #fbf8f2;
+}
+
+.invoice-payments > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px dashed #d8c7ae;
+  font-size: 10px;
+}
+
+.invoice-payment-rows > div {
+  display: grid;
+  grid-template-columns: .8fr 1fr 1.7fr 1fr auto;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid #eee5da;
+  font-size: 9px;
+}
+
+.invoice-payment-rows > div:last-child { border-bottom: 0; }
+.invoice-payment-rows small { grid-column: 1 / -1; color: #7d7068; }
+
 .invoice-bank > header {
   display: flex;
   align-items: center;
@@ -686,6 +717,7 @@
   }
 
   .invoice-summary,
+  .invoice-payments,
   .invoice-note,
   .invoice-bank,
   .invoice-bank-account {
