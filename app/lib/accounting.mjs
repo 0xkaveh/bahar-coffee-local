@@ -649,7 +649,7 @@ export function summarizeExpenses(dataOrExpenses, { asOf } = {}) {
  */
 export function calculatePartnerBalances(
   data,
-  { from, to, revenue: revenueOverride, cogs: cogsOverride } = {},
+  { from, to, revenue: revenueOverride, cogs: cogsOverride, cogsComplete: cogsCompleteOverride } = {},
 ) {
   const sales = (data?.sales || []).filter((sale) => inRange(sale.date, from, to)),
     revenue = Number.isFinite(Number(revenueOverride))
@@ -665,6 +665,10 @@ export function calculatePartnerBalances(
               : Math.max(n(sale.cogsTotal), 0)),
           0,
         ),
+    cogsComplete = typeof cogsCompleteOverride === "boolean"
+      ? cogsCompleteOverride
+      : sales.every((sale) => sale.cogsComplete !== false),
+    cogsMissingBeans = [...new Set(sales.flatMap((sale) => sale.cogsMissingBeans || []))],
     linkedPurchaseIds = new Set(
       (data?.purchases || [])
         .filter((purchase) => purchase.id != null)
@@ -700,6 +704,8 @@ export function calculatePartnerBalances(
   return {
     revenue,
     cogs,
+    cogsComplete,
+    cogsMissingBeans,
     businessExpenses,
     businessProfit,
     investorMonthlyPayment: investor.monthlyAmount,

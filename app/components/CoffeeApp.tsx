@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import Analytics, { estimateCogsPerKg } from "./Analytics";
+import Analytics from "./Analytics";
 import JalaliDateInput, { toFaDate } from "./JalaliDateInput";
 import MoneyInput from "./MoneyInput";
 import InvoiceModal, { getInvoiceNumber } from "./InvoiceModal";
@@ -8,6 +8,7 @@ import { toGregorian, toJalaali } from "jalaali-js";
 import { BAHAR_WORKSPACE_ID, supabase } from "../lib/supabase";
 import {
   calculateFinancials,
+  estimateCogsPerKgDetailed,
   getEffectiveProductPrice,
   getSaleItems,
   getProductPriceComparison,
@@ -1179,15 +1180,28 @@ export default function CoffeeApp() {
            <div className="stats">
              <S t="سبز" v={C.green} />
              <S t="مطالبات" v={C.receivables} money />
-             <S t="سود قابل تقسیم ماه" v={monthlyPartnerBalances.ownersPool} money />
+             <S
+               t="سود قابل تقسیم ماه"
+               v={monthlyPartnerBalances.cogsComplete ? monthlyPartnerBalances.ownersPool : "قابل محاسبه نیست"}
+               money={monthlyPartnerBalances.cogsComplete}
+             />
              <S t="فروخته‌شده" v={totalSold} />
            </div>
           <div className="dashboard-finance-strip">
-            <KpiCard label="مانده واقعی ماه کاوه" value={moneyThousandLabel(monthlyPartnerBalances.kavehBalance)} tone={monthlyPartnerBalances.kavehBalance < 0 ? "danger" : "success"} />
-            <KpiCard label="مانده واقعی ماه توحید" value={moneyThousandLabel(monthlyPartnerBalances.tohidBalance)} tone={monthlyPartnerBalances.tohidBalance < 0 ? "danger" : "success"} />
+            <KpiCard label="بهای دان مصرف‌شده با افت ۱۲٪" value={monthlyPartnerBalances.cogsComplete ? moneyThousandLabel(monthlyPartnerBalances.cogs) : "ناقص"} tone={monthlyPartnerBalances.cogsComplete ? "" : "danger"} />
+            <KpiCard label="سود پس از بهای دان و هزینه‌ها" value={monthlyPartnerBalances.cogsComplete ? moneyThousandLabel(monthlyPartnerBalances.businessProfit) : "قابل محاسبه نیست"} tone={monthlyPartnerBalances.businessProfit < 0 ? "danger" : ""} />
+            <KpiCard label="تعهد ثابت سرمایه‌گذار" value={moneyThousandLabel(monthlyPartnerBalances.investorObligation)} />
+            <KpiCard label="مانده واقعی ماه کاوه" value={monthlyPartnerBalances.cogsComplete ? moneyThousandLabel(monthlyPartnerBalances.kavehBalance) : "قابل محاسبه نیست"} tone={monthlyPartnerBalances.kavehBalance < 0 ? "danger" : "success"} />
+            <KpiCard label="مانده واقعی ماه توحید" value={monthlyPartnerBalances.cogsComplete ? moneyThousandLabel(monthlyPartnerBalances.tohidBalance) : "قابل محاسبه نیست"} tone={monthlyPartnerBalances.tohidBalance < 0 ? "danger" : "success"} />
             <KpiCard label="خرج نقدی ماه (با خرید دان)" value={moneyThousandLabel(expenseSummary.month.totalCashOutflow)} />
             <KpiCard label="مطالبات بدون پوشش چک" value={moneyThousandLabel(customerLedger.totals.uncoveredReceivables)} tone="warning" />
           </div>
+          {!monthlyPartnerBalances.cogsComplete && (
+            <div className="debt-reminder" role="alert">
+              <b>سود قابل اعتماد نیست</b>
+              <span>قیمت خرید واقعی بعضی دان‌های مصرف‌شده ناقص است{monthlyPartnerBalances.cogsMissingBeans.length ? `: ${monthlyPartnerBalances.cogsMissingBeans.join("، ")}` : ""}. تا تکمیل خریدها، مانده کاوه و توحید نمایش داده نمی‌شود.</span>
+            </div>
+          )}
           <button
             type="button"
             className={`partner-reminder ${investorSettlement.remaining > 0 ? "pending" : "paid"}`}
@@ -2266,31 +2280,37 @@ export default function CoffeeApp() {
               </select>
             </div>
           </div>
+          {!report.cogsComplete && (
+            <div className="debt-reminder" role="alert">
+              <b>محاسبه سود این بازه متوقف شد</b>
+              <span>قیمت خرید واقعی دان‌های مصرف‌شده کامل نیست{report.cogsMissingBeans.length ? `: ${report.cogsMissingBeans.join("، ")}` : ""}. فروش و هزینه‌ها نمایش داده می‌شوند، اما سود و مانده شرکا تا تکمیل بهای دان قابل اعتماد نیست.</span>
+            </div>
+          )}
           <div className="grid2">
             <Card title={`P&L عملکردی — ${reportRange}`}>
               <Rows
                 r={[
                   ["فروش", report.revenue],
-                  ["COGS با اثر افت ۱۲٪", -report.cogs],
-                  ["سود ناخالص", report.grossProfit],
+                  ["COGS با اثر افت ۱۲٪", report.cogsComplete ? -report.cogs : "قابل محاسبه نیست"],
+                  ["سود ناخالص", report.cogsComplete ? report.grossProfit : "قابل محاسبه نیست"],
                   ["هزینه", -report.expenses],
-                  ["سود خالص قبل از سرمایه‌گذار", report.operatingProfit],
+                  ["سود خالص قبل از سرمایه‌گذار", report.cogsComplete ? report.operatingProfit : "قابل محاسبه نیست"],
                   ["تعهد ثابت سرمایه‌گذار", -report.partnerBalances.investorObligation],
-                  ["سود قابل تقسیم", report.partnerBalances.ownersPool],
+                  ["سود قابل تقسیم", report.cogsComplete ? report.partnerBalances.ownersPool : "قابل محاسبه نیست"],
                 ]}
               />
             </Card>
             <Card title={`سهم تعهدی و برداشت شرکا — ${reportRange}`}>
               <Rows
                 r={[
-                  ["سود کسب‌وکار", report.partnerBalances.businessProfit],
+                  ["سود کسب‌وکار", report.cogsComplete ? report.partnerBalances.businessProfit : "قابل محاسبه نیست"],
                   [`پرداخت ثابت سرمایه‌گذار (${f(report.partnerBalances.investorMonths)} ماه)`, -report.partnerBalances.investorObligation],
-                  [`سهم ایجادشده کاوه ${data.settings.split}٪`, report.partnerBalances.kavehEarned],
+                  [`سهم ایجادشده کاوه ${data.settings.split}٪`, report.cogsComplete ? report.partnerBalances.kavehEarned : "قابل محاسبه نیست"],
                   ["برداشت/خرید شخصی کاوه", -report.partnerBalances.kavehDeductions],
-                  ["مانده کاوه", report.partnerBalances.kavehBalance],
-                  [`سهم ایجادشده توحید ${100 - data.settings.split}٪`, report.partnerBalances.tohidEarned],
+                  ["مانده کاوه", report.cogsComplete ? report.partnerBalances.kavehBalance : "قابل محاسبه نیست"],
+                  [`سهم ایجادشده توحید ${100 - data.settings.split}٪`, report.cogsComplete ? report.partnerBalances.tohidEarned : "قابل محاسبه نیست"],
                   ["برداشت/خرید شخصی توحید", -report.partnerBalances.tohidDeductions],
-                  ["مانده توحید", report.partnerBalances.tohidBalance],
+                  ["مانده توحید", report.cogsComplete ? report.partnerBalances.tohidBalance : "قابل محاسبه نیست"],
                 ]}
               />
             </Card>
@@ -3359,7 +3379,11 @@ export default function CoffeeApp() {
       normalizedItems = saleItems.map((item: R) => {
         const product = data.products.find((row: R) => row.name === item.product),
           kg = Math.max(Number(item.kg) || 0, 0),
-          pricePerKg = Math.max(Number(product?.price) || 0, 0);
+          pricePerKg = Math.max(Number(product?.price) || 0, 0),
+          costing = estimateCogsPerKgDetailed(data, item.product, {
+            asOf: form.date || localIsoDate(),
+            formula: product?.formula,
+          });
         return {
           ...item,
           product: item.product || "",
@@ -3367,7 +3391,14 @@ export default function CoffeeApp() {
           kg,
           pricePerKg,
           productTotal: kg * pricePerKg / 1e6,
-          cogsTotal: kg * estimateCogsPerKg(data, item.product),
+          cogsTotal: kg * costing.costPerKg,
+          cogsPerKg: costing.costPerKg,
+          cogsComplete: costing.complete,
+          cogsVersion: costing.complete ? 2 : 1,
+          cogsMissingBeans: costing.missingBeans,
+          formulaSnapshot: (product?.formula || []).map((part: R) => ({ ...part })),
+          roastYield: 0.88,
+          roastCostFactor: 1.12,
         };
       }),
       productTotal = normalizedItems.reduce((sum: number, item: R) => sum + item.productTotal, 0),
@@ -3399,6 +3430,7 @@ export default function CoffeeApp() {
         isIsoDate(dueDate) &&
         normalizedItems.length > 0 &&
         normalizedItems.every((item: R) => item.product && item.kg > 0 && item.pricePerKg > 0) &&
+        normalizedItems.every((item: R) => item.cogsComplete) &&
         productTotal > 0 &&
         Number.isFinite(total) &&
         total >= 0 &&
@@ -3413,6 +3445,8 @@ export default function CoffeeApp() {
         note={
           !inventoryOk
             ? "موجودی یکی از محصولات برای این فاکتور کافی نیست."
+            : normalizedItems.some((item: R) => item.product && !item.cogsComplete)
+              ? `بهای تمام‌شده ناقص است؛ خرید واقعی این دان‌ها ثبت نشده: ${[...new Set(normalizedItems.flatMap((item: R) => item.cogsMissingBeans || []))].join("، ")}`
             : "هر تعداد محصول لازم است اضافه کنید؛ فرمول محرمانه در فاکتور نمایش داده نمی‌شود."
         }
         fields={
@@ -3516,7 +3550,9 @@ export default function CoffeeApp() {
             return setMsg("مبلغ نهایی باید صفر یا بیشتر و حداکثر برابر جمع قبل از تخفیف باشد");
           if (!ok)
             return setMsg(
-              "فروش ثبت نشد: تاریخ شمسی معتبر، مقدار مثبت و موجودی کافی لازم است",
+              normalizedItems.some((item: R) => item.product && !item.cogsComplete)
+                ? `فروش ثبت نشد: ابتدا خرید واقعی همه دان‌های فرمول را ثبت کنید (${[...new Set(normalizedItems.flatMap((item: R) => item.cogsMissingBeans || []))].join("، ")})`
+                : "فروش ثبت نشد: تاریخ شمسی معتبر، مقدار مثبت و موجودی کافی لازم است",
             );
           const saleId =
               editingSale?.id ||
@@ -3541,6 +3577,9 @@ export default function CoffeeApp() {
               invoiceNote: String(form.invoiceNote || "").trim(),
               pricePerKg: normalizedItems.length === 1 ? normalizedItems[0].pricePerKg : 0,
               cogsTotal: normalizedItems.reduce((sum: number, item: R) => sum + item.cogsTotal, 0),
+              cogsComplete: normalizedItems.every((item: R) => item.cogsComplete),
+              cogsVersion: 2,
+              cogsMissingBeans: [],
             },
             shippingExpense =
               shippingPayer === "با قهوه بحار" && shippingCost > 0
@@ -4006,7 +4045,7 @@ function S({ t, v, unit = "kg", money = false }: R) {
     <div className="stat">
       <span>{t}</span>
       <strong>
-        {money ? moneyThousandLabel(v) : `${f(v)} ${unit}`}
+        {money ? moneyThousandLabel(v) : typeof v === "number" ? `${f(v)} ${unit}` : v}
       </strong>
     </div>
   );
@@ -4017,7 +4056,7 @@ function Rows({ r }: R) {
       {r.map((x: any[]) => (
         <div key={x[0]}>
           <span>{x[0]}</span>
-          <b>{moneyThousandLabel(x[1])}</b>
+          <b>{typeof x[1] === "number" ? moneyThousandLabel(x[1]) : x[1]}</b>
         </div>
       ))}
     </div>

@@ -200,6 +200,16 @@ test("partner balances deduct business costs before split and personal draws aft
   close(balances.tohidBalance, 15.5);
 });
 
+test("marks owner balances unreliable when an invoice has incomplete bean cost", () => {
+  const balances = calculatePartnerBalances({
+    sales: [{ id: "bad-cost", date: "2026-07-01", total: 78, cogsTotal: 10, cogsComplete: false, cogsMissingBeans: ["PB"] }],
+    expenses: [], purchases: [], settings: { investorMonthlyPayment: 50, investorStartDate: "2026-06-22", split: 50 },
+  }, { from: "2026-06-22", to: "2026-07-14" });
+
+  assert.equal(balances.cogsComplete, false);
+  assert.deepEqual(balances.cogsMissingBeans, ["PB"]);
+});
+
 test("calculates Solar-Hijri month boundaries", () => {
   const bounds = previousJalaaliMonthBounds("2026-07-13");
   assert.equal(bounds.periodKey, "1405-03");

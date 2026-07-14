@@ -327,6 +327,7 @@ export function getSaleItems(sale) {
         0,
       );
       return {
+        ...item,
         id: item.id ?? `${sale.id ?? "sale"}-item-${index}`,
         product: item.product || item.productName || "",
         roastLevel: item.roastLevel || sale.roastLevel || "",
@@ -337,6 +338,13 @@ export function getSaleItems(sale) {
           ? productTotal
           : Math.max(n(item.netProductTotal), 0),
         cogsTotal: item.cogsTotal == null ? null : Math.max(n(item.cogsTotal), 0),
+        cogsPerKg: item.cogsPerKg == null ? null : Math.max(n(item.cogsPerKg), 0),
+        cogsComplete: item.cogsComplete,
+        cogsVersion: item.cogsVersion,
+        cogsMissingBeans: Array.isArray(item.cogsMissingBeans) ? item.cogsMissingBeans : [],
+        formulaSnapshot: Array.isArray(item.formulaSnapshot) ? item.formulaSnapshot : undefined,
+        roastYield: item.roastYield,
+        roastCostFactor: item.roastCostFactor,
       };
     });
   if (!sale?.product && !(n(sale?.kg) > 0)) return [];
@@ -352,6 +360,13 @@ export function getSaleItems(sale) {
       0,
     ),
     cogsTotal: sale?.cogsTotal == null ? null : Math.max(n(sale.cogsTotal), 0),
+    cogsPerKg: sale?.cogsPerKg == null ? null : Math.max(n(sale.cogsPerKg), 0),
+    cogsComplete: sale?.cogsComplete,
+    cogsVersion: sale?.cogsVersion,
+    cogsMissingBeans: Array.isArray(sale?.cogsMissingBeans) ? sale.cogsMissingBeans : [],
+    formulaSnapshot: Array.isArray(sale?.formulaSnapshot) ? sale.formulaSnapshot : undefined,
+    roastYield: sale?.roastYield,
+    roastCostFactor: sale?.roastCostFactor,
   }];
 }
 
@@ -484,20 +499,60 @@ export function mergeSupplierQuotes(
     );
 }
 
-export function estimateFallbackCogsPerKg(data, productName) {
-  const product = (data.products || []).find((item) => item.name === productName);
-  if (!product || !Array.isArray(product.formula)) return 0;
-  return product.formula.reduce((sum, component) => {
-    const purchases = (data.purchases || []).filter(
-      (purchase) => purchase.bean === component.bean,
-    );
-    const kg = purchases.reduce((total, purchase) => total + n(purchase.kg), 0);
-    const cost = purchases.reduce(
-      (total, purchase) => total + purchaseTotalMillion(purchase),
-      0,
-    );
-    return sum + (kg ? (cost / (kg * 0.88)) * (n(component.pct) / 100) : 0);
-  }, 0);
+export function estimateCogsPerKgDetailed(
+  data,
+  productName,
+  { asOf, formula: formulaOverride } = {},
+) {
+  const product = (data.products || []).find((item) => item.name === productName),
+    formula = Array.isArray(formulaOverride) && formulaOverride.length
+      ? formulaOverride
+      : product?.formula,
+    components = Array.isArray(formula)
+      ? formula.filter((component) => n(component?.pct) > 0)
+      : [],
+    percentTotal = components.reduce((sum, component) => sum + n(component.pct), 0),
+    lines = components.map((component) => {
+      const purchases = (data.purchases || []).filter(
+          (purchase) =>
+            beanNamesMatch(purchase.bean, component.bean) &&
+            (!asOf || !purchase.date || String(purchase.date) <= String(asOf)),
+        ),
+        greenKg = purchases.reduce((total, purchase) => total + Math.max(n(purchase.kg), 0), 0),
+        greenCost = purchases.reduce(
+          (total, purchase) => total + Math.max(purchaseTotalMillion(purchase), 0),
+          0,
+        ),
+        greenUnitCost = greenKg > 0 ? greenCost / greenKg : 0,
+        roastedUnitCost = greenKg > 0 ? greenUnitCost * 1.12 : 0;
+      return {
+        bean: component.bean,
+        pct: n(component.pct),
+        greenKg,
+        greenCost,
+        greenUnitCost,
+        roastedUnitCost,
+        weightedCost: roastedUnitCost * n(component.pct) / 100,
+        complete: greenKg > 0 && greenCost > 0,
+      };
+    }),
+    missingBeans = lines.filter((line) => !line.complete).map((line) => line.bean),
+    complete = components.length > 0 && Math.abs(percentTotal - 100) < 1e-9 && missingBeans.length === 0;
+  return {
+    product: productName,
+    complete,
+    percentTotal,
+    missingBeans,
+    lines,
+    roastLossPercent: 12,
+    roastYield: 0.88,
+    roastCostFactor: 1.12,
+    costPerKg: complete ? lines.reduce((sum, line) => sum + line.weightedCost, 0) : 0,
+  };
+}
+
+export function estimateFallbackCogsPerKg(data, productName, options = {}) {
+  return estimateCogsPerKgDetailed(data, productName, options).costPerKg;
 }
 
 /** Freezes legacy invoices once so later catalog or purchase changes stay prospective. */
@@ -519,10 +574,31 @@ export function snapshotLegacySales(data) {
             : legacyProductTotal > 0
               ? legacyProductTotal
               : item.kg * pricePerKg / 1e6,
-          cogsTotal = item.cogsTotal != null
-            ? item.cogsTotal
-            : item.kg * estimateFallbackCogsPerKg(data, item.product);
-        return { ...item, pricePerKg, productTotal, cogsTotal };
+          cogsEstimate = estimateCogsPerKgDetailed(data, item.product, {
+            asOf: sale.date,
+            formula: item.formulaSnapshot || product?.formula,
+          }),
+          hasTrustedSnapshot = Number(item.cogsVersion) >= 2 && item.cogsComplete !== false,
+          cogsTotal = hasTrustedSnapshot
+            ? Math.max(n(item.cogsTotal), 0)
+            : cogsEstimate.complete
+              ? item.kg * cogsEstimate.costPerKg
+              : item.cogsTotal != null
+                ? Math.max(n(item.cogsTotal), 0)
+                : 0;
+        return {
+          ...item,
+          pricePerKg,
+          productTotal,
+          cogsTotal,
+          cogsPerKg: item.kg > 0 ? cogsTotal / item.kg : 0,
+          cogsComplete: hasTrustedSnapshot || cogsEstimate.complete,
+          cogsVersion: hasTrustedSnapshot ? Number(item.cogsVersion) : cogsEstimate.complete ? 2 : 1,
+          cogsMissingBeans: cogsEstimate.missingBeans,
+          formulaSnapshot: item.formulaSnapshot || (product?.formula || []).map((part) => ({ ...part })),
+          roastYield: 0.88,
+          roastCostFactor: 1.12,
+        };
       }),
       kg = items.reduce((sum, item) => sum + item.kg, 0),
       shippingInTotal =
@@ -550,6 +626,8 @@ export function snapshotLegacySales(data) {
       pricePerKg: pricedItems.length === 1 ? pricedItems[0].pricePerKg : 0,
       productTotal,
       cogsTotal,
+      cogsComplete: items.every((item) => item.cogsComplete !== false),
+      cogsMissingBeans: [...new Set(items.flatMap((item) => item.cogsMissingBeans || []))],
       listTotal,
       discountAmount,
       total,
@@ -678,6 +756,7 @@ export function calculateFinancials(data, { from, to } = {}) {
     to,
     revenue,
     cogs,
+    cogsComplete: sales.every((sale) => sale.cogsComplete !== false),
   }),
     distributableBeforeInvestor = Math.max(settledRevenue - settledCogs - expenses, 0),
     investorObligation = partnerBalances.investorObligation,
@@ -689,6 +768,8 @@ export function calculateFinancials(data, { from, to } = {}) {
   return {
     revenue,
     cogs,
+    cogsComplete: partnerBalances.cogsComplete,
+    cogsMissingBeans: partnerBalances.cogsMissingBeans,
     grossProfit: revenue - cogs,
     expenses,
     operatingProfit: revenue - cogs - expenses,

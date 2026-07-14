@@ -7,6 +7,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   calculateFinancials,
+  estimateCogsPerKgDetailed,
   estimateFallbackCogsPerKg,
   getEffectiveProductPrice,
   getLatestGreenBeanPrice,
@@ -240,17 +241,57 @@ test("allocates receipts only to the same customer in date/id order", () => {
   assert.deepEqual(result.settledSaleIds, [1]);
 });
 
-test("uses snapshot COGS and falls back to weighted purchases with 12 percent loss", () => {
+test("uses snapshot COGS and applies the requested 12 percent roast-loss cost factor", () => {
   const base = {
     products: [{ name: "Mix", formula: [{ bean: "Brazil", pct: 100 }] }],
     purchases: [{ bean: "Brazil", kg: 100, total: 26.4 }],
     receipts: [], checks: [], expenses: [], settings: { partner: 5, split: 50 },
   };
-  close(estimateFallbackCogsPerKg(base, "Mix"), 0.3);
+  close(estimateFallbackCogsPerKg(base, "Mix"), 0.29568);
   const fallback = calculateFinancials({ ...base, sales: [{ id: 1, date: "2026-01-01", product: "Mix", kg: 10, total: 7 }] });
-  close(fallback.cogs, 3);
+  close(fallback.cogs, 2.9568);
   const snapshot = calculateFinancials({ ...base, sales: [{ id: 1, date: "2026-01-01", product: "Mix", kg: 10, total: 7, cogsTotal: 4 }] });
   close(snapshot.cogs, 4);
+});
+
+test("never treats a missing bean purchase as zero cost", () => {
+  const estimate = estimateCogsPerKgDetailed({
+    products: [{ name: "Mix", formula: [{ bean: "A", pct: 70 }, { bean: "B", pct: 30 }] }],
+    purchases: [{ bean: "A", kg: 100, total: 100 }],
+  }, "Mix");
+
+  assert.equal(estimate.complete, false);
+  assert.deepEqual(estimate.missingBeans, ["B"]);
+  close(estimate.costPerKg, 0);
+});
+
+test("repairs an untrusted legacy COGS snapshot from actual purchases and formula", () => {
+  const [sale] = snapshotLegacySales({
+    products: [{ name: "Mix", formula: [{ bean: "A", pct: 100 }] }],
+    purchases: [{ bean: "A", date: "2026-01-01", kg: 100, total: 100 }],
+    sales: [{ id: "legacy", date: "2026-01-02", product: "Mix", kg: 10, total: 20, cogsTotal: 1 }],
+  });
+
+  close(sale.cogsTotal, 11.2);
+  assert.equal(sale.cogsComplete, true);
+  assert.equal(sale.items[0].cogsVersion, 2);
+});
+
+test("a 78 million sale cannot create fake distributable profit after bean cost and fixed payment", () => {
+  const data = {
+    products: [{ name: "Mix", formula: [{ bean: "A", pct: 100 }] }],
+    purchases: [{ bean: "A", date: "2026-07-01", kg: 100, total: 100 }],
+    sales: [{ id: "s78", date: "2026-07-02", customer: "A", product: "Mix", kg: 55.714285714285715, total: 78 }],
+    receipts: [], checks: [], expenses: [],
+    settings: { investorMonthlyPayment: 50, investorStartDate: "2026-06-22", split: 50 },
+  };
+  data.sales = snapshotLegacySales(data);
+  const result = calculateFinancials(data, { from: "2026-06-22", to: "2026-07-14" });
+
+  close(result.cogs, 62.4);
+  close(result.partnerBalances.businessProfit, 15.6);
+  close(result.partnerBalances.investorObligation, 50);
+  close(result.partnerBalances.ownersPool, -34.4);
 });
 
 test("snapshots legacy invoice price and COGS once and remains idempotent", () => {
@@ -261,7 +302,7 @@ test("snapshots legacy invoice price and COGS once and remains idempotent", () =
     },
     first = snapshotLegacySales(original);
   assert.equal(first[0].pricePerKg, 700_000);
-  close(first[0].cogsTotal, 3);
+  close(first[0].cogsTotal, 2.9568);
   assert.equal(original.sales[0].pricePerKg, undefined);
 
   const second = snapshotLegacySales({
@@ -270,7 +311,7 @@ test("snapshots legacy invoice price and COGS once and remains idempotent", () =
     sales: first,
   });
   assert.equal(second[0].pricePerKg, 700_000);
-  close(second[0].cogsTotal, 3);
+  close(second[0].cogsTotal, 2.9568);
 });
 
 test("applies the report date range to sales, receipts, checks and expenses", () => {
