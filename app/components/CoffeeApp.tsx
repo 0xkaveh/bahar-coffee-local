@@ -40,6 +40,7 @@ import {
   isCashPaymentMethod,
   UNASSIGNED_DESTINATION_ID,
 } from "../lib/payments.mjs";
+import { formatTomanNumber } from "../lib/currency.mjs";
 type R = Record<string, any>;
 const beans = [
   "روبوستا ویتنام",
@@ -256,19 +257,15 @@ const f = (n: number) =>
 const fm = (n: number) =>
   new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 3 }).format(n);
 const fThousandToman = (toman: number) =>
-  new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 3 }).format(
-    Number(toman) / 1000,
-  );
+  formatTomanNumber(Number(toman) || 0);
 const fMoneyThousand = (millionToman: number) =>
-  new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 3 }).format(
-    Number(millionToman || 0) * 1000,
-  );
+  fThousandToman(Number(millionToman || 0) * 1_000_000);
 const moneyThousandLabel = (millionToman: number) =>
-  `${fMoneyThousand(millionToman)} هزار تومان`;
+  `${fMoneyThousand(millionToman)} تومان`;
 const isLikelyTomanEnteredAsThousand = (value: unknown) =>
   Number(value) >= 100_000;
 const thousandTomanHint =
-  "قیمت را به هزار تومان وارد کنید؛ مثلاً ۱۲۷۰ یعنی ۱٬۲۷۰٬۰۰۰ تومان";
+  "قیمت را مستقیم به تومان وارد کنید؛ مثلاً 1.270.000 تومان";
 const deltaLabel = (value: number | null) =>
   value == null ? "سابقه کافی نیست" : `${value > 0 ? "+" : ""}${f(value)}٪`;
 const supplierFetchErrorFa = (code: string) =>
@@ -909,18 +906,24 @@ export default function CoffeeApp() {
         <MoneyInput
           label={l}
           value={
-            type === "money-million" && form[n] != null
-              ? Number(form[n]) * 1000
-              : form[n] ?? null
+            form[n] == null
+              ? null
+              : type === "money-million"
+                ? Number(form[n]) * 1_000_000
+                : Number(form[n]) * 1000
           }
           onValueChange={(value) =>
             setForm({
               ...form,
-              [n]: type === "money-million" && value != null ? value / 1000 : value,
+              [n]: value == null
+                ? null
+                : type === "money-million"
+                  ? value / 1_000_000
+                  : value / 1000,
             })
           }
-          unit="هزار تومان"
-          example={type === "money-thousand" ? "۱٬۲۵۰" : "۱۲٬۵۰۰"}
+          unit="تومان"
+          example={type === "money-thousand" ? "1.250.000" : "78.000.000"}
         />
       ) : (
         <label>
@@ -1305,12 +1308,12 @@ export default function CoffeeApp() {
               {inp("kg", "وزن", "number")}
               {inp("unitPriceThousand", "قیمت هر کیلو", "money-thousand")}
               <label>
-                مبلغ کل (هزار تومان)
+                مبلغ کل (تومان)
                 <input
                   readOnly
                   value={
                     form.kg && form.unitPriceThousand
-                      ? fm(+form.kg * +form.unitPriceThousand)
+                      ? `${fThousandToman(+form.kg * +form.unitPriceThousand * 1000)} تومان`
                       : "—"
                   }
                 />
@@ -1356,8 +1359,8 @@ export default function CoffeeApp() {
             "تاریخ",
             "دانه",
             "وزن",
-            "قیمت/kg (هزار تومان)",
-            "مبلغ کل (هزار تومان)",
+            "قیمت/kg (تومان)",
+            "مبلغ کل (تومان)",
             "عملیات",
           ]}
           rows={data.purchases.map((x: R) => [
@@ -1590,10 +1593,10 @@ export default function CoffeeApp() {
             <Card title="مشخصات و یادداشت‌ها"><dl className="customer-details"><div><dt>نام</dt><dd>{customer.name}</dd></div><div><dt>مجموعه</dt><dd>{customer.company || "—"}</dd></div><div><dt>تلفن</dt><dd dir="ltr">{customer.phone}</dd></div><div><dt>ایمیل</dt><dd dir="ltr">{customer.email || "—"}</dd></div><div><dt>کد ملی / شناسه</dt><dd>{customer.nationalId || "—"}</dd></div><div><dt>آدرس‌ها</dt><dd>{(customer.addresses || []).join(" | ") || "—"}</dd></div><div className="full"><dt>یادداشت</dt><dd>{customer.notes || "—"}</dd></div></dl></Card>
             <Card title="الگوی خرید و پرداخت"><div className="customer-insights"><p><span>کل خرید تاریخی</span><b>{moneyThousandLabel(sumSales(sales))}</b></p><p><span>تعداد فاکتور</span><b>{f(sales.length)}</b></p><p><span>میانگین مبلغ فاکتور</span><b>{moneyThousandLabel(sales.length ? sumSales(sales) / sales.length : 0)}</b></p><p><span>بزرگ‌ترین فاکتور</span><b>{largestSale ? moneyThousandLabel(largestSale.total) : "—"}</b></p><p><span>آخرین خرید</span><b>{lastSale ? toFaDate(lastSale.date) : "—"}</b></p><p><span>بدهی سررسیدگذشته</span><b>{moneyThousandLabel(ledger.overdueDebt)}</b></p></div><div className="payment-methods">{paymentMethods.length ? paymentMethods.map((row: any) => <span key={row.method}>{row.method}: {moneyThousandLabel(row.amount)} · {f(row.count)} بار</span>) : <span>هنوز روش پرداختی ثبت نشده است.</span>}</div></Card>
           </div>
-          <div className="card table"><div className="table-heading"><h2>سوابق فاکتورها</h2><p>همه مبالغ به هزار تومان</p></div><div className="scroll"><table><thead><tr><th>تاریخ</th><th>اقلام</th><th>وزن</th><th>مبلغ (هزار تومان)</th><th>پرداخت‌شده</th><th>مانده</th><th>سررسید</th><th>فاکتور</th></tr></thead><tbody>{sales.length ? [...sales].sort((a: R, b: R) => String(b.date).localeCompare(String(a.date))).map((sale: R) => { const inv: R = ledgerBySale.get(String(sale.id)) || {}; return <tr key={sale.id}><td>{toFaDate(sale.date)}</td><td>{getSaleItems(sale).map((item: R) => item.product).join(" + ")}</td><td>{fm(getSaleItems(sale).reduce((sum: number, item: R) => sum + item.kg, 0))} kg</td><td>{fMoneyThousand(sale.total)}</td><td>{fMoneyThousand(inv.paid || 0)}</td><td className={(inv.open || 0) > 0 ? "money-negative" : "money-positive"}>{fMoneyThousand(inv.open || 0)}</td><td>{sale.dueDate ? toFaDate(sale.dueDate) : "—"}</td><td><button type="button" className="link" onClick={() => invoice(sale)}>مشاهده</button></td></tr>; }) : <tr><td colSpan={8} className="empty-row">هنوز فاکتوری ثبت نشده است.</td></tr>}</tbody></table></div></div>
+          <div className="card table"><div className="table-heading"><h2>سوابق فاکتورها</h2><p>همه مبالغ به تومان</p></div><div className="scroll"><table><thead><tr><th>تاریخ</th><th>اقلام</th><th>وزن</th><th>مبلغ (تومان)</th><th>پرداخت‌شده</th><th>مانده</th><th>سررسید</th><th>فاکتور</th></tr></thead><tbody>{sales.length ? [...sales].sort((a: R, b: R) => String(b.date).localeCompare(String(a.date))).map((sale: R) => { const inv: R = ledgerBySale.get(String(sale.id)) || {}; return <tr key={sale.id}><td>{toFaDate(sale.date)}</td><td>{getSaleItems(sale).map((item: R) => item.product).join(" + ")}</td><td>{fm(getSaleItems(sale).reduce((sum: number, item: R) => sum + item.kg, 0))} kg</td><td>{fMoneyThousand(sale.total)}</td><td>{fMoneyThousand(inv.paid || 0)}</td><td className={(inv.open || 0) > 0 ? "money-negative" : "money-positive"}>{fMoneyThousand(inv.open || 0)}</td><td>{sale.dueDate ? toFaDate(sale.dueDate) : "—"}</td><td><button type="button" className="link" onClick={() => invoice(sale)}>مشاهده</button></td></tr>; }) : <tr><td colSpan={8} className="empty-row">هنوز فاکتوری ثبت نشده است.</td></tr>}</tbody></table></div></div>
           <div className="grid2 customer-history-grid">
             <Card title="محصولات خریداری‌شده"><div className="rows">{productSummary.length ? productSummary.map((row: any) => <div key={row.product}><span>{row.product}</span><b>{fm(row.kg)} kg · {moneyThousandLabel(row.amount)}</b></div>) : <p className="hint">هنوز خریدی ثبت نشده است.</p>}</div></Card>
-            <div className="card table"><div className="table-heading"><h2>سوابق پرداخت</h2><p>همه مبالغ به هزار تومان</p></div><div className="scroll"><table><thead><tr><th>تاریخ</th><th>روش</th><th>وضعیت</th><th>مبلغ (هزار تومان)</th></tr></thead><tbody>{paymentRows.length ? paymentRows.map((row: R, index: number) => <tr key={row.id ?? index}><td>{toFaDate(row.displayDate)}</td><td>{row.displayMethod}</td><td>{row.displayStatus}</td><td>{fMoneyThousand(row.amount)}</td></tr>) : <tr><td colSpan={4} className="empty-row">هنوز پرداختی ثبت نشده است.</td></tr>}</tbody></table></div></div>
+            <div className="card table"><div className="table-heading"><h2>سوابق پرداخت</h2><p>همه مبالغ به تومان</p></div><div className="scroll"><table><thead><tr><th>تاریخ</th><th>روش</th><th>وضعیت</th><th>مبلغ (تومان)</th></tr></thead><tbody>{paymentRows.length ? paymentRows.map((row: R, index: number) => <tr key={row.id ?? index}><td>{toFaDate(row.displayDate)}</td><td>{row.displayMethod}</td><td>{row.displayStatus}</td><td>{fMoneyThousand(row.amount)}</td></tr>) : <tr><td colSpan={4} className="empty-row">هنوز پرداختی ثبت نشده است.</td></tr>}</tbody></table></div></div>
           </div>
         </>
       );
@@ -1632,11 +1635,11 @@ export default function CoffeeApp() {
           )}
           <div className="card table debtors-table">
             <div className="table-heading">
-              <div><h2>مانده به تفکیک مشتری</h2><p>همه مبالغ به هزار تومان</p></div>
+              <div><h2>مانده به تفکیک مشتری</h2><p>همه مبالغ به تومان</p></div>
             </div>
             <div className="scroll">
               <table>
-                <thead><tr><th>مشتری</th><th>مانده بدهی (هزار تومان)</th><th>چک نزد ما</th><th>بدون پوشش</th><th>اعتبار</th><th>قدیمی‌ترین فاکتور باز</th><th>وضعیت</th><th>عملیات</th></tr></thead>
+                <thead><tr><th>مشتری</th><th>مانده بدهی (تومان)</th><th>چک نزد ما</th><th>بدون پوشش</th><th>اعتبار</th><th>قدیمی‌ترین فاکتور باز</th><th>وضعیت</th><th>عملیات</th></tr></thead>
                 <tbody>
                   {activeCustomers.length ? activeCustomers.map((customer: R) => {
                     const status = customer.overdueDebt > 0
@@ -2048,7 +2051,7 @@ export default function CoffeeApp() {
           </div>
           <Crud
             title="ثبت هزینه‌های مشترک کسب‌وکار"
-            note="همه مبالغ این بخش بر حسب هزار تومان‌اند و از سود مشترک کسب‌وکار کم می‌شوند. برداشت شخصی فقط در صفحه «برداشت شرکا» ثبت می‌شود."
+            note="همه مبالغ این بخش بر حسب تومان‌اند و از سود مشترک کسب‌وکار کم می‌شوند. برداشت شخصی فقط در صفحه «برداشت شرکا» ثبت می‌شود."
             editing={editing?.collection === "expenses"}
             cancel={resetForm}
             fields={
@@ -2214,7 +2217,7 @@ export default function CoffeeApp() {
               <p className="hint">مبلغ پیشنهادی برابر مانده ۵۰ میلیون همین ماه است. پرداخت ناقص هم قابل ثبت و پیگیری است.</p>
               <form className="standalone-form" onSubmit={(event) => { event.preventDefault(); saveSettlement(); }}>
                 <JalaliDateInput label="تاریخ پرداخت" value={settlementForm.paymentDate || localIsoDate()} onChange={(value) => setSettlementForm({ ...settlementForm, paymentDate: value })} />
-                <MoneyInput label="مبلغ پرداخت" value={Number(settlementForm.amount === "" ? investorSettlement.remaining : settlementForm.amount) * 1000} onValueChange={(value) => setSettlementForm({ ...settlementForm, amount: value == null ? "" : value / 1000 })} unit="هزار تومان" example="۵۰٬۰۰۰" />
+                <MoneyInput label="مبلغ پرداخت" value={Number(settlementForm.amount === "" ? investorSettlement.remaining : settlementForm.amount) * 1_000_000} onValueChange={(value) => setSettlementForm({ ...settlementForm, amount: value == null ? "" : value / 1_000_000 })} unit="تومان" example="50.000.000" />
                 <label className="full-field">توضیح پرداخت<textarea required value={settlementForm.note || ""} onChange={(event) => setSettlementForm({ ...settlementForm, note: event.target.value })} placeholder={`مثلاً پرداخت ماهانه سرمایه‌گذار بابت ${investorSettlement.periodLabel}`} /></label>
                 <div className="form-actions"><button disabled={!settlementEditingId && investorSettlement.remaining <= 0}>{settlementEditingId ? "ثبت تغییرات" : "ثبت پرداخت"}</button>{settlementEditingId && <button type="button" className="secondary" onClick={resetSettlementForm}>انصراف</button>}</div>
               </form>
@@ -2437,7 +2440,7 @@ export default function CoffeeApp() {
         fields={
           <>
             {inp("name", "نام")}
-            {inp("price", "قیمت فروش هر کیلو (هزار تومان)", "money-thousand")}
+            {inp("price", "قیمت فروش هر کیلو", "money-thousand")}
             {[0, 1, 2, 3].map((i) => (
               <label key={i}>
                 جزء {i + 1}
@@ -2488,28 +2491,27 @@ export default function CoffeeApp() {
                     {priceSuggestion.lines.map((line: R) => (
                       <div key={line.bean}>
                         <span>{line.bean} · {f(line.pct)}٪</span>
-                        <b>{fThousandToman(line.price.priceToman)} هزار تومان</b>
+                        <b>{fThousandToman(line.price.priceToman)} تومان</b>
                         <small>{line.price.sourceLabel}{line.price.date ? ` · ${toFaDate(line.price.date)}` : ""}</small>
                       </div>
                     ))}
                   </div>
                   <div className="pricing-calculation">
-                    <div><span>میانگین وزنی دان سبز</span><b>{fThousandToman(priceSuggestion.weightedGreenToman)} هزار تومان</b></div>
-                    <div><span>بعد از افزودن ۱۲٪ افت رُست</span><b>{fThousandToman(priceSuggestion.roastAdjustedToman)} هزار تومان</b></div>
-                    <div><span>بعد از افزودن ۲۵٪ سود</span><b>{fThousandToman(priceSuggestion.suggestedToman)} هزار تومان</b></div>
+                    <div><span>میانگین وزنی دان سبز</span><b>{fThousandToman(priceSuggestion.weightedGreenToman)} تومان</b></div>
+                    <div><span>بعد از افزودن ۱۲٪ افت رُست</span><b>{fThousandToman(priceSuggestion.roastAdjustedToman)} تومان</b></div>
+                    <div><span>بعد از افزودن ۲۵٪ سود</span><b>{fThousandToman(priceSuggestion.suggestedToman)} تومان</b></div>
                   </div>
-                  <label className="pricing-adjustment">
-                    تعدیل شما روی پیشنهاد (هزار تومان؛ مثبت یا منفی)
-                    <input
-                      type="number"
-                      step="1"
-                      value={form.priceAdjustmentThousand ?? ""}
-                      placeholder="مثلاً ۵۰ یا ‎−۳۰"
-                      onChange={(event) => setForm({ ...form, priceAdjustmentThousand: event.target.value })}
-                    />
-                  </label>
+                  <MoneyInput
+                    label="تعدیل شما روی پیشنهاد؛ مثبت یا منفی"
+                    value={form.priceAdjustmentThousand == null || form.priceAdjustmentThousand === "" ? null : Number(form.priceAdjustmentThousand) * 1000}
+                    onValueChange={(value) => setForm({ ...form, priceAdjustmentThousand: value == null ? "" : value / 1000 })}
+                    unit="تومان"
+                    example="50.000"
+                    min={-1_000_000_000_000}
+                    required={false}
+                  />
                   <div className="pricing-confirm">
-                    <div><span>قیمت نهایی پیشنهادی</span><strong>{fThousandToman(adjustedSuggestionToman)} هزار تومان</strong></div>
+                    <div><span>قیمت نهایی پیشنهادی</span><strong>{fThousandToman(adjustedSuggestionToman)} تومان</strong></div>
                     <button
                       type="button"
                       disabled={adjustedSuggestionToman <= 0}
@@ -2623,7 +2625,7 @@ export default function CoffeeApp() {
         heads={["محصول", "قیمت", "فرمول محرمانه", "عملیات"]}
         rows={data.products.map((x: R) => [
           x.name,
-          `${fThousandToman(x.price)} هزار تومان`,
+          `${fThousandToman(x.price)} تومان`,
           x.formula.map((q: R) => `${q.bean} ${q.pct}٪`).join(" + "),
           <div className="row-actions" key={`${x.id}-actions`}>
             <button
@@ -2807,7 +2809,7 @@ export default function CoffeeApp() {
         ["contact", "شماره / آیدی"],
         ["link", "لینک عمومی"],
         ["item", "محصول یا دانه"],
-        ["price", "قیمت هر کیلو (هزار تومان)"],
+        ["price", "قیمت هر کیلو (تومان)"],
         ["observedAt", "تاریخ منبع"],
         ["fetchedAt", "تاریخ دریافت"],
         ["status", "وضعیت"],
@@ -2969,12 +2971,12 @@ export default function CoffeeApp() {
             </div>
             <MoneyInput
               label="قیمت فروش هر کیلو"
-              value={priceValue === "" ? null : Number(priceValue)}
+              value={priceValue === "" ? null : Number(priceValue) * 1000}
               onValueChange={(value) =>
-                setForm((current: R) => ({ ...current, priceValue: value }))
+                setForm((current: R) => ({ ...current, priceValue: value == null ? "" : value / 1000 }))
               }
-              unit="هزار تومان"
-              example="۱٬۲۵۰"
+              unit="تومان"
+              example="1.250.000"
               min={1}
               maxFractionDigits={0}
             />
@@ -3087,7 +3089,7 @@ export default function CoffeeApp() {
                       <td>{row.item}</td>
                       <td>
                         {row.price > 0
-                          ? `${row.unitUnconfirmed ? "≈ " : ""}${fThousandToman(row.price)} هزار تومان`
+                          ? `${row.unitUnconfirmed ? "≈ " : ""}${fThousandToman(row.price)} تومان`
                           : "—"}
                       </td>
                       <td title={row.observedAt || ""}>
@@ -3129,7 +3131,7 @@ export default function CoffeeApp() {
                             <b className="neutral">دان سبز</b>
                           )}
                           {row.price > 0 && !row.unitUnconfirmed && (
-                            <b className="neutral">هزار تومان/کیلو</b>
+                            <b className="neutral">تومان/کیلو</b>
                           )}
                           {row.outlier && (
                             <b className="bad">
@@ -3161,7 +3163,7 @@ export default function CoffeeApp() {
                   <tr>
                     <th>تاریخ</th>
                     <th>محصول</th>
-                    <th>قیمت هر کیلو (هزار تومان)</th>
+                    <th>قیمت هر کیلو (تومان)</th>
                     <th>روش ثبت</th>
                     <th>عملیات</th>
                   </tr>
@@ -3179,7 +3181,7 @@ export default function CoffeeApp() {
                           "—"}
                       </td>
                       <td>
-                        {fThousandToman(Number(row.priceToman ?? row.price))} هزار تومان
+                        {fThousandToman(Number(row.priceToman ?? row.price))} تومان
                       </td>
                       <td>{row.source === "online" ? "آنلاین" : "دستی"}</td>
                       <td>
@@ -3434,10 +3436,10 @@ export default function CoffeeApp() {
             ])}
             <MoneyInput
               label="مبلغ ارسال"
-              value={form.shippingCost == null ? null : Number(form.shippingCost) * 1000}
-              onValueChange={(value) => setForm({ ...form, shippingCost: value == null ? null : value / 1000 })}
-              unit="هزار تومان"
-              example="۱٬۵۰۰"
+              value={form.shippingCost == null ? null : Number(form.shippingCost) * 1_000_000}
+              onValueChange={(value) => setForm({ ...form, shippingCost: value == null ? null : value / 1_000_000 })}
+              unit="تومان"
+              example="1.500.000"
               required={false}
             />
             <div className="invoice-lines-editor full-field">
@@ -3453,7 +3455,7 @@ export default function CoffeeApp() {
                     <label>محصول<select required value={item.product || ""} onChange={(event) => setSaleItems(saleItems.map((row: R, rowIndex: number) => rowIndex === index ? { ...row, product: event.target.value } : row))}><option value="" disabled>{data.products.length ? "انتخاب محصول" : "ابتدا محصول تعریف کنید"}</option>{data.products.map((product: R) => <option key={product.id ?? product.name}>{product.name}</option>)}</select></label>
                     <label>درجه رُست<select value={item.roastLevel || roastLevels[0]} onChange={(event) => setSaleItems(saleItems.map((row: R, rowIndex: number) => rowIndex === index ? { ...row, roastLevel: event.target.value } : row))}>{roastLevels.map((level) => <option key={level}>{level}</option>)}</select></label>
                     <label>وزن (کیلو)<input required type="number" min="0.001" step="any" value={item.kg ?? ""} onChange={(event) => setSaleItems(saleItems.map((row: R, rowIndex: number) => rowIndex === index ? { ...row, kg: event.target.value } : row))} /></label>
-                    <label>قیمت هر کیلو<input readOnly value={`${fThousandToman(calculated.pricePerKg || 0)} هزار تومان`} /></label>
+                    <label>قیمت هر کیلو<input readOnly value={`${fThousandToman(calculated.pricePerKg || 0)} تومان`} /></label>
                     <label>مبلغ ردیف<input readOnly value={moneyThousandLabel(calculated.productTotal || 0)} /></label>
                     <small className={(Number(item.kg) || 0) > stock + (editingByProduct[item.product] || 0) ? "stock-error" : ""}>موجودی فعلی: {f(stock)} کیلو</small>
                     <button type="button" className="remove-line" disabled={saleItems.length === 1} onClick={() => {
@@ -3483,13 +3485,13 @@ export default function CoffeeApp() {
               </div>
               <MoneyInput
                 label="مبلغ نهایی قابل پرداخت پس از تخفیف"
-                value={(hasFinalTotalOverride ? total : listTotal) * 1000}
+                value={(hasFinalTotalOverride ? total : listTotal) * 1_000_000}
                 onValueChange={(value) => setForm({
                   ...form,
-                  finalTotal: value == null ? null : value / 1000,
+                  finalTotal: value == null ? null : value / 1_000_000,
                 })}
-                unit="هزار تومان"
-                example="۴۰٬۰۰۰"
+                unit="تومان"
+                example="40.000.000"
               />
               <button
                 type="button"
@@ -3569,7 +3571,7 @@ export default function CoffeeApp() {
           resetForm();
           setMsg("فروش و فاکتور ذخیره شد");
         }}
-        heads={["تاریخ", "سررسید", "مشتری", "اقلام", "وزن کل", "مبلغ (هزار تومان)", "فاکتور", "عملیات"]}
+        heads={["تاریخ", "سررسید", "مشتری", "اقلام", "وزن کل", "مبلغ (تومان)", "فاکتور", "عملیات"]}
         rows={data.sales.map((x: R) => [
           toFaDate(x.date),
           x.dueDate ? toFaDate(x.dueDate) : "—",
@@ -3768,17 +3770,17 @@ export default function CoffeeApp() {
           ))}
           <MoneyInput
             label="اصل سرمایه دریافتی"
-            value={Number(data.settings.investorPrincipal || 0) * 1000}
-            onValueChange={(value) => set("investorPrincipal", value == null ? 0 : value / 1000)}
-            unit="هزار تومان"
-            example="۱٬۰۰۰٬۰۰۰"
+            value={Number(data.settings.investorPrincipal || 0) * 1_000_000}
+            onValueChange={(value) => set("investorPrincipal", value == null ? 0 : value / 1_000_000)}
+            unit="تومان"
+            example="1.000.000.000"
           />
           <MoneyInput
             label="پرداخت ثابت ماهانه سرمایه‌گذار"
-            value={Number(data.settings.investorMonthlyPayment || 0) * 1000}
-            onValueChange={(value) => set("investorMonthlyPayment", value == null ? 0 : value / 1000)}
-            unit="هزار تومان"
-            example="۵۰٬۰۰۰"
+            value={Number(data.settings.investorMonthlyPayment || 0) * 1_000_000}
+            onValueChange={(value) => set("investorMonthlyPayment", value == null ? 0 : value / 1_000_000)}
+            unit="تومان"
+            example="50.000.000"
           />
           <JalaliDateInput
             label="تاریخ شروع تعهد ماهانه سرمایه‌گذار"
@@ -3963,7 +3965,7 @@ function PriceCard({ product, stock, comparison }: R) {
     <article className={`price-card ${stock.status}`}>
       <div className="price-card-title">
         <h3>{product.name}</h3>
-        <strong>{fThousandToman(Number(product.price))} هزار تومان</strong>
+        <strong>{fThousandToman(Number(product.price))} تومان</strong>
       </div>
       <div className="stock-line">
         <span>موجودی {f(stock.currentKg)} کیلو</span>
@@ -3977,7 +3979,7 @@ function PriceCard({ product, stock, comparison }: R) {
       {inventoryMessage && <p className="stock-warning">{inventoryMessage}</p>}
       <div className="price-comparisons">
         <span>
-          مبنای روز قبل: {comparison.previous ? `${fThousandToman(comparison.previous.priceToman)} هزار تومان` : "سابقه کافی نیست"}
+          مبنای روز قبل: {comparison.previous ? `${fThousandToman(comparison.previous.priceToman)} تومان` : "سابقه کافی نیست"}
           {comparison.previous && (
             <b className={deltaClass(comparison.previousDeltaPercent)}>
               {deltaLabel(comparison.previousDeltaPercent)}
@@ -3985,7 +3987,7 @@ function PriceCard({ product, stock, comparison }: R) {
           )}
         </span>
         <span>
-          مبنای ۷ روزه: {comparison.weekAgo ? `${fThousandToman(comparison.weekAgo.priceToman)} هزار تومان` : "سابقه کافی نیست"}
+          مبنای ۷ روزه: {comparison.weekAgo ? `${fThousandToman(comparison.weekAgo.priceToman)} تومان` : "سابقه کافی نیست"}
           {comparison.weekAgo && (
             <b className={deltaClass(comparison.weekDeltaPercent)}>
               {deltaLabel(comparison.weekDeltaPercent)}

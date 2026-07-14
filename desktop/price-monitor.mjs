@@ -298,7 +298,7 @@ export function parseTelegramPricePage(html, source, fetchedAt = new Date().toIS
       grade: gradeFromRawName(row.rawName),
       rawPrice: row.rawNumber,
       priceTomanPerKg: row.rawNumber * 1_000,
-      unit: "هزار تومان/کیلو (فرض)",
+      unit: "تومان/کیلو (تبدیل‌شده از منبع)",
       unitUnconfirmed: true,
       confidence: "review",
       observedAt: message.observedAt || null,

@@ -1,33 +1,14 @@
 "use client";
 
 import { useId, useState } from "react";
+import { formatTomanNumber, parseTomanInput } from "../lib/currency.mjs";
 
-const latinDigits = (value: string) =>
-  value
-    .replace(/[۰-۹]/g, (digit) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(digit)))
-    .replace(/[٠-٩]/g, (digit) => String("٠١٢٣٤٥٦٧٨٩".indexOf(digit)));
-
-export const parseLocalizedNumber = (value: string) => {
-  const normalized = latinDigits(value)
-    .replace(/[٬,\s]/g, "")
-    .replace(/٫/g, ".")
-    .replace(/[^\d.]/g, "");
-  const [integer = "", ...fractions] = normalized.split(".");
-  const canonical = fractions.length
-    ? `${integer || "0"}.${fractions.join("")}`
-    : integer;
-  if (!canonical) return null;
-  const number = Number(canonical);
-  return Number.isFinite(number) ? number : null;
-};
+export const parseLocalizedNumber = parseTomanInput;
 
 const formatValue = (value: number | null | undefined, fractionDigits: number) =>
   value == null || !Number.isFinite(value)
     ? ""
-    : new Intl.NumberFormat("fa-IR", {
-        useGrouping: true,
-        maximumFractionDigits: fractionDigits,
-      }).format(value);
+    : formatTomanNumber(value + fractionDigits * 0);
 
 type MoneyInputProps = {
   label: string;
@@ -50,10 +31,10 @@ export default function MoneyInput({
   label,
   value,
   onValueChange,
-  unit = "هزار تومان",
-  example = "۱٬۲۵۰",
+  unit = "تومان",
+  example = "78.000.000",
   placeholder,
-  maxFractionDigits = 3,
+  maxFractionDigits = 0,
   min = 0,
   max,
   required = true,

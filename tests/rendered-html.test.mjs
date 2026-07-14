@@ -27,7 +27,7 @@ test("server-renders the secure Bahar Coffee shell", async () => {
 });
 
 test("keeps desktop persistence sandboxed and private data out of source", async () => {
-  const [main, preload, desktopHtml, packageJson, gitignore, coffeeApp, invoiceModal, analytics, paymentAccounts, payments, priceMonitor] =
+  const [main, preload, desktopHtml, packageJson, gitignore, coffeeApp, invoiceModal, analytics, paymentAccounts, payments, currency, priceMonitor] =
     await Promise.all([
       readFile(new URL("../desktop/main.mjs", import.meta.url), "utf8"),
       readFile(new URL("../desktop/preload.cjs", import.meta.url), "utf8"),
@@ -39,6 +39,7 @@ test("keeps desktop persistence sandboxed and private data out of source", async
       readFile(new URL("../app/components/Analytics.tsx", import.meta.url), "utf8"),
       readFile(new URL("../app/lib/payment-accounts.mjs", import.meta.url), "utf8"),
       readFile(new URL("../app/lib/payments.mjs", import.meta.url), "utf8"),
+      readFile(new URL("../app/lib/currency.mjs", import.meta.url), "utf8"),
       readFile(new URL("../desktop/price-monitor.mjs", import.meta.url), "utf8"),
     ]);
 
@@ -65,13 +66,14 @@ test("keeps desktop persistence sandboxed and private data out of source", async
   assert.match(coffeeApp, /restoreInProgressRef\.current/);
   assert.match(coffeeApp, /await desktopSaveQueueRef\.current\.catch/);
   assert.match(coffeeApp, /تاریخ قیمت نمی‌تواند آینده باشد/);
-  assert.match(coffeeApp, /قیمت فروش هر کیلو \(هزار تومان\)/);
-  assert.match(coffeeApp, /قیمت هر کیلو \(هزار تومان\)/);
+  assert.match(coffeeApp, /قیمت فروش هر کیلو/);
+  assert.match(coffeeApp, /قیمت هر کیلو \(تومان\)/);
   assert.match(coffeeApp, /Math\.round\(\+form\.price \* 1000\)/);
   assert.match(coffeeApp, /price = Math\.round\(priceThousand \* 1000\)/);
-  assert.doesNotMatch(coffeeApp, /قیمت فروش هر کیلو \(تومان\)/);
-  assert.doesNotMatch(coffeeApp, /قیمت هر کیلو \(میلیون تومان\)/);
-  assert.match(coffeeApp, /همه مبالغ به هزار تومان/);
+  assert.match(coffeeApp, /همه مبالغ به تومان/);
+  assert.match(coffeeApp, /\* 1_000_000/);
+  assert.match(currency, /formatTomanNumber/);
+  assert.match(currency, /replace\(\/[,]\/g, "\."\)/);
   assert.match(invoiceModal, /getPaymentAccounts/);
   assert.match(invoiceModal, /یکی از حساب‌های زیر/);
   assert.match(invoiceModal, /invoice\.discountAmount/);
@@ -89,7 +91,7 @@ test("keeps desktop persistence sandboxed and private data out of source", async
   assert.match(coffeeApp, /پرداخت ثابت ماهانه سرمایه‌گذار/);
   assert.match(coffeeApp, /سود قابل تقسیم ماه/);
   assert.doesNotMatch(coffeeApp, /سهم شریک \(%\)|کمیسیون شریک|ثبت پرداخت سهم ۵٪ شریک/);
-  assert.doesNotMatch([coffeeApp, invoiceModal, analytics].join("\n"), /میلیون تومان|م\.ت/);
+  assert.doesNotMatch([coffeeApp, invoiceModal, analytics].join("\n"), /هزار تومان|میلیون تومان|م\.ت/);
   assert.match(coffeeApp, /aria-sort=/);
   assert.match(coffeeApp, /sortSupplierRows/);
   assert.match(coffeeApp, /signInWithPassword/);

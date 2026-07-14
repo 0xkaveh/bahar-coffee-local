@@ -10,6 +10,7 @@ import {
   isValidIranianCard,
   isValidIranianIban,
 } from "../lib/payment-accounts.mjs";
+import { formatTomanNumber } from "../lib/currency.mjs";
 
 type Row = Record<string, any>;
 
@@ -26,17 +27,13 @@ type InvoiceModalProps = {
 };
 
 const moneyThousand = (value: number) =>
-  new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 3 }).format(
-    (Number(value) || 0) * 1000,
-  );
+  formatTomanNumber((Number(value) || 0) * 1_000_000);
 const kilograms = (value: number) =>
   new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 2 }).format(
     Number(value) || 0,
   );
 const thousandToman = (value: number) =>
-  new Intl.NumberFormat("fa-IR", { maximumFractionDigits: 3 }).format(
-    (Number(value) || 0) / 1000,
-  );
+  formatTomanNumber(Number(value) || 0);
 
 const stableHash = (value: string) => {
   let hash = 2166136261;
@@ -308,8 +305,8 @@ export default function InvoiceModal({
                       {item.roastLevel && <small>رُست {item.roastLevel}</small>}
                     </td>
                     <td>{kilograms(item.kg)} کیلوگرم</td>
-                    <td>{thousandToman(item.pricePerKg)} هزار تومان</td>
-                    <td>{moneyThousand(item.productTotal)} هزار تومان</td>
+                    <td>{thousandToman(item.pricePerKg)} تومان</td>
+                    <td>{moneyThousand(item.productTotal)} تومان</td>
                   </tr>
                 ))}
                 {Number(invoice.shippingCost) > 0 && (
@@ -322,7 +319,7 @@ export default function InvoiceModal({
                     <td>—</td>
                     <td>
                       {invoice.shippingPayer === "با مشتری"
-                        ? `${moneyThousand(invoice.shippingCost)} هزار تومان`
+                        ? `${moneyThousand(invoice.shippingCost)} تومان`
                         : "با فروشنده"}
                     </td>
                   </tr>
@@ -334,39 +331,39 @@ export default function InvoiceModal({
           <section className="invoice-summary" aria-label="جمع‌بندی فاکتور">
             <div>
               <span>جمع کالا</span>
-              <b>{moneyThousand(productTotal)} هزار تومان</b>
+              <b>{moneyThousand(productTotal)} تومان</b>
             </div>
             {invoice.shippingPayer === "با مشتری" && Number(invoice.shippingCost) > 0 && (
               <div>
                 <span>ارسال</span>
-                <b>{moneyThousand(invoice.shippingCost)} هزار تومان</b>
+                <b>{moneyThousand(invoice.shippingCost)} تومان</b>
               </div>
             )}
             {discountAmount > 0 && (
               <div className="invoice-discount">
                 <span>تخفیف</span>
-                <b>− {moneyThousand(discountAmount)} هزار تومان</b>
+                <b>− {moneyThousand(discountAmount)} تومان</b>
               </div>
             )}
             <div className="invoice-total">
               <span>جمع نهایی</span>
-              <strong>{moneyThousand(total)} هزار تومان</strong>
+              <strong>{moneyThousand(total)} تومان</strong>
             </div>
             <div>
               <span>پرداخت‌شده</span>
-              <b>{moneyThousand(paid)} هزار تومان</b>
+              <b>{moneyThousand(paid)} تومان</b>
             </div>
             <div className={remaining > 0 ? "invoice-remaining" : ""}>
               <span>مانده همین فاکتور</span>
-              <b>{moneyThousand(remaining)} هزار تومان</b>
+              <b>{moneyThousand(remaining)} تومان</b>
             </div>
             <div>
               <span>مانده قبلی / سایر فاکتورها</span>
-              <b>{moneyThousand(prior)} هزار تومان</b>
+              <b>{moneyThousand(prior)} تومان</b>
             </div>
             <div className="invoice-payable">
               <span>کل مبلغ قابل پرداخت مشتری</span>
-              <strong>{moneyThousand(payable)} هزار تومان</strong>
+              <strong>{moneyThousand(payable)} تومان</strong>
             </div>
           </section>
 
@@ -374,7 +371,7 @@ export default function InvoiceModal({
             <section className="invoice-payments" aria-label="سابقه پرداخت‌های این فاکتور">
               <header>
                 <span>پرداخت‌های این فاکتور</span>
-                <strong>{moneyThousand(paymentAllocations.reduce((sum: number, row: Row) => sum + Number(row.amount || 0), 0))} هزار تومان</strong>
+                <strong>{moneyThousand(paymentAllocations.reduce((sum: number, row: Row) => sum + Number(row.amount || 0), 0))} تومان</strong>
               </header>
               <div className="invoice-payment-rows">
                 {paymentAllocations.map((payment: Row, index: number) => (
@@ -383,7 +380,7 @@ export default function InvoiceModal({
                     <b>{payment.method || (payment.source === "check" ? "چک وصول‌شده" : "دریافت")}</b>
                     <span>{payment.paymentAccountLabel || "تعیین‌نشده"}</span>
                     <span dir="ltr">{payment.trackingRef || "—"}</span>
-                    <strong>{moneyThousand(payment.amount)} هزار تومان</strong>
+                    <strong>{moneyThousand(payment.amount)} تومان</strong>
                     {payment.note && <small>{payment.note}</small>}
                   </div>
                 ))}
