@@ -20,8 +20,9 @@ import {
 } from "../lib/finance.mjs";
 import {
   buildCustomerLedger,
+  calculateInvestorSettlement,
   calculatePartnerBalances,
-  calculatePartnerSettlement,
+  INVESTOR_PAYMENT_TYPE,
   EXPENSE_CATEGORIES,
   normalizeExpenseCategory,
   summarizeExpenses,
@@ -162,7 +163,10 @@ const defaults: R = {
     iban: "",
     accountHolder: "",
     thanks: "از خرید شما سپاسگزاریم",
-    partner: 5,
+    investorName: "سرمایه‌گذار",
+    investorPrincipal: 1000,
+    investorMonthlyPayment: 50,
+    investorStartDate: "2026-07-14",
     split: 50,
     reminder: 7,
   },
@@ -734,8 +738,7 @@ export default function CoffeeApp() {
       cogs = financial.cogs,
       profit = financial.operatingProfit,
       cashProfit = financial.distributable,
-      partner = financial.partnerShare,
-      remain = financial.remainder;
+      investorObligation = financial.investorObligation;
     return {
       ...financial,
       purchased,
@@ -747,8 +750,7 @@ export default function CoffeeApp() {
       cogs,
       profit,
       cashProfit,
-      partner,
-      remain,
+      investorObligation,
       green:
         Object.values(purchased).reduce((a: number, b: any) => a + b, 0) -
         data.roasts.reduce((s: number, x: R) => s + x.input, 0),
@@ -763,7 +765,7 @@ export default function CoffeeApp() {
       from: expenseSummary.bounds.month.from,
       to: expenseSummary.bounds.month.to,
     }),
-    partnerSettlement = calculatePartnerSettlement(data, {
+    investorSettlement = calculateInvestorSettlement(data, {
       asOf: currentAccountingDate,
     }),
     selectedInvoiceLedger = selectedInvoice
@@ -1174,25 +1176,23 @@ export default function CoffeeApp() {
            <div className="stats">
              <S t="سبز" v={C.green} />
              <S t="مطالبات" v={C.receivables} money />
-             <S t="سود عملیاتی ماه" v={monthlyPartnerBalances.businessProfit} money />
+             <S t="سود قابل تقسیم ماه" v={monthlyPartnerBalances.ownersPool} money />
              <S t="فروخته‌شده" v={totalSold} />
            </div>
           <div className="dashboard-finance-strip">
-            <KpiCard label="مانده سهم تعهدی ماه کاوه" value={moneyThousandLabel(monthlyPartnerBalances.kavehBalance)} tone={monthlyPartnerBalances.kavehBalance < 0 ? "danger" : "success"} />
-            <KpiCard label="مانده سهم تعهدی ماه توحید" value={moneyThousandLabel(monthlyPartnerBalances.tohidBalance)} tone={monthlyPartnerBalances.tohidBalance < 0 ? "danger" : "success"} />
+            <KpiCard label="مانده واقعی ماه کاوه" value={moneyThousandLabel(monthlyPartnerBalances.kavehBalance)} tone={monthlyPartnerBalances.kavehBalance < 0 ? "danger" : "success"} />
+            <KpiCard label="مانده واقعی ماه توحید" value={moneyThousandLabel(monthlyPartnerBalances.tohidBalance)} tone={monthlyPartnerBalances.tohidBalance < 0 ? "danger" : "success"} />
             <KpiCard label="خرج نقدی ماه (با خرید دان)" value={moneyThousandLabel(expenseSummary.month.totalCashOutflow)} />
             <KpiCard label="مطالبات بدون پوشش چک" value={moneyThousandLabel(customerLedger.totals.uncoveredReceivables)} tone="warning" />
           </div>
-          {partnerSettlement.amountDue > 0 && (
-            <button
-              type="button"
-              className={`partner-reminder ${partnerSettlement.remaining > 0 ? "pending" : "paid"}`}
-              onClick={() => { resetForm(); setPage("برداشت شرکا"); }}
-            >
-              <span>تسویه سهم شریک بابت {partnerSettlement.periodLabel}</span>
-              <b>{partnerSettlement.remaining > 0 ? `${moneyThousandLabel(partnerSettlement.remaining)} باقی‌مانده` : "تسویه کامل شده"}</b>
-            </button>
-          )}
+          <button
+            type="button"
+            className={`partner-reminder ${investorSettlement.remaining > 0 ? "pending" : "paid"}`}
+            onClick={() => { resetForm(); setPage("برداشت شرکا"); }}
+          >
+            <span>پرداخت ثابت {investorSettlement.investorName} برای {investorSettlement.periodLabel}</span>
+            <b>{investorSettlement.amountDue <= 0 ? "تعهد هنوز شروع نشده" : investorSettlement.remaining > 0 ? `${moneyThousandLabel(investorSettlement.remaining)} پرداخت‌نشده` : "پرداخت کامل شده"}</b>
+          </button>
           <div className="dashboard-actions" aria-label="دسترسی سریع">
             <button type="button" onClick={() => { resetForm(); setPage("مطالبات و بدهکاران"); }}>پیگیری بدهکاران</button>
             <button type="button" onClick={() => { resetForm(); setPage("هزینه‌ها"); }}>ثبت هزینه مشترک</button>
@@ -2116,6 +2116,10 @@ export default function CoffeeApp() {
             return category === EXPENSE_CATEGORIES.WITHDRAWAL_KAVEH || category === EXPENSE_CATEGORIES.WITHDRAWAL_TOHID;
           })
           .sort((a: R, b: R) => String(b.date || "").localeCompare(String(a.date || ""))),
+        investorPaymentRows = (data.partnerSettlements || [])
+          .filter((row: R) => row.paymentType === INVESTOR_PAYMENT_TYPE)
+          .sort((a: R, b: R) => String(b.paymentDate || "").localeCompare(String(a.paymentDate || ""))),
+        legacySettlementCount = (data.partnerSettlements || []).filter((row: R) => row.paymentType !== INVESTOR_PAYMENT_TYPE).length,
         selectedOwner = form.owner || "kaveh",
         selectedWithdrawalCategory = selectedOwner === "tohid"
           ? EXPENSE_CATEGORIES.WITHDRAWAL_TOHID
@@ -2125,7 +2129,7 @@ export default function CoffeeApp() {
           setSettlementForm({ paymentDate: localIsoDate(), amount: "", note: "" });
         },
         saveSettlement = () => {
-          const amount = Number(settlementForm.amount || partnerSettlement.remaining),
+          const amount = Number(settlementForm.amount || investorSettlement.remaining),
             note = String(settlementForm.note || "").trim(),
             paymentDate = settlementForm.paymentDate || localIsoDate(),
             previous = settlementEditingId
@@ -2135,13 +2139,14 @@ export default function CoffeeApp() {
             return setMsg("تاریخ پرداخت، مبلغ مثبت و توضیح تسویه الزامی است");
           const record = {
             id: previous?.id || globalThis.crypto?.randomUUID?.() || `${Date.now()}-partner-settlement`,
-            periodKey: previous?.periodKey || partnerSettlement.periodKey,
-            periodLabel: previous?.periodLabel || partnerSettlement.periodLabel,
-            dueDate: previous?.dueDate || partnerSettlement.dueDate,
+            paymentType: INVESTOR_PAYMENT_TYPE,
+            periodKey: previous?.periodKey || investorSettlement.periodKey,
+            periodLabel: previous?.periodLabel || investorSettlement.periodLabel,
+            dueDate: previous?.dueDate || investorSettlement.dueDate,
             paymentDate,
             amount,
-            rate: previous?.rate ?? partnerSettlement.rate,
-            profitBase: previous?.profitBase ?? partnerSettlement.netProfit,
+            fixedAmount: previous?.fixedAmount ?? investorSettlement.monthlyAmount,
+            principalSnapshot: previous?.principalSnapshot ?? investorSettlement.principal,
             note,
           };
           setData((current: R) => ({
@@ -2151,7 +2156,7 @@ export default function CoffeeApp() {
               : [...(current.partnerSettlements || []), record],
           }));
           resetSettlementForm();
-          setMsg(settlementEditingId ? "پرداخت شریک اصلاح شد" : "پرداخت شریک ثبت شد");
+          setMsg(settlementEditingId ? "پرداخت سرمایه‌گذار اصلاح شد" : "پرداخت سرمایه‌گذار ثبت شد");
         };
       return (
         <>
@@ -2159,22 +2164,22 @@ export default function CoffeeApp() {
             <KpiCard label="برداشت این ماه کاوه" value={moneyThousandLabel(expenseSummary.month.kavehDeductions)} />
             <KpiCard label="برداشت این ماه توحید" value={moneyThousandLabel(expenseSummary.month.tohidDeductions)} />
             <KpiCard
-              label={`مانده تسویه شریک برای ${partnerSettlement.periodLabel}`}
-              value={moneyThousandLabel(partnerSettlement.remaining)}
-              tone={partnerSettlement.remaining > 0 ? "warning" : "success"}
+              label={`مانده پرداخت سرمایه‌گذار برای ${investorSettlement.periodLabel}`}
+              value={moneyThousandLabel(investorSettlement.remaining)}
+              tone={investorSettlement.remaining > 0 ? "warning" : "success"}
             />
           </div>
 
-          <div className={`partner-settlement-card ${partnerSettlement.remaining > 0 ? "pending" : "settled"}`}>
+          <div className={`partner-settlement-card ${investorSettlement.remaining > 0 ? "pending" : "settled"}`}>
             <div>
-              <span className="section-kicker">یادآوری اول ماه</span>
-              <h2>تسویه {fm(partnerSettlement.rate)}٪ سود خالص {partnerSettlement.periodLabel}</h2>
+              <span className="section-kicker">تعهد ثابت ماهانه</span>
+              <h2>پرداخت {investorSettlement.investorName} برای {investorSettlement.periodLabel}</h2>
               <p>
-                سود خالص: <b>{moneyThousandLabel(partnerSettlement.netProfit)}</b> · مبلغ تعهد: <b>{moneyThousandLabel(partnerSettlement.amountDue)}</b> · پرداخت‌شده: <b>{moneyThousandLabel(partnerSettlement.amountPaid)}</b>
+                اصل سرمایه: <b>{moneyThousandLabel(investorSettlement.principal)}</b> · مبلغ ماهانه: <b>{moneyThousandLabel(investorSettlement.amountDue)}</b> · پرداخت‌شده: <b>{moneyThousandLabel(investorSettlement.amountPaid)}</b>
               </p>
-              <small>موعد محاسباتی: {toFaDate(partnerSettlement.dueDate)}. برداشت‌های شخصی در سود خالص این محاسبه وارد نمی‌شوند.</small>
+              <small>این ۵۰ میلیون مستقل از درصد سود است و قبل از تقسیم مانده بین کاوه و توحید از سود ماه کم می‌شود. برداشت شخصی بعد از تقسیم از سهم همان شخص کم می‌شود.</small>
             </div>
-            <strong>{partnerSettlement.amountDue <= 0 ? "برای ماه قبل پرداختی ندارید" : partnerSettlement.remaining > 0 ? `${moneyThousandLabel(partnerSettlement.remaining)} باقی‌مانده` : "تسویه کامل"}</strong>
+            <strong>{investorSettlement.amountDue <= 0 ? "تعهد هنوز شروع نشده" : investorSettlement.remaining > 0 ? `${moneyThousandLabel(investorSettlement.remaining)} پرداخت‌نشده` : "پرداخت کامل"}</strong>
           </div>
 
           <div className="grid2 partner-ledger-grid">
@@ -2205,13 +2210,13 @@ export default function CoffeeApp() {
               </form>
             </Card>
 
-            <Card title="ثبت پرداخت سهم ۵٪ شریک">
-              <p className="hint">مبلغ پیشنهادی برابر مانده تعهد ماه قبل است. پرداخت ناقص هم قابل ثبت و پیگیری است.</p>
+            <Card title="ثبت پرداخت ماهانه سرمایه‌گذار">
+              <p className="hint">مبلغ پیشنهادی برابر مانده ۵۰ میلیون همین ماه است. پرداخت ناقص هم قابل ثبت و پیگیری است.</p>
               <form className="standalone-form" onSubmit={(event) => { event.preventDefault(); saveSettlement(); }}>
                 <JalaliDateInput label="تاریخ پرداخت" value={settlementForm.paymentDate || localIsoDate()} onChange={(value) => setSettlementForm({ ...settlementForm, paymentDate: value })} />
-                <MoneyInput label="مبلغ پرداخت" value={Number(settlementForm.amount === "" ? partnerSettlement.remaining : settlementForm.amount) * 1000} onValueChange={(value) => setSettlementForm({ ...settlementForm, amount: value == null ? "" : value / 1000 })} unit="هزار تومان" example="۱۲٬۵۰۰" />
-                <label className="full-field">توضیح پرداخت<textarea required value={settlementForm.note || ""} onChange={(event) => setSettlementForm({ ...settlementForm, note: event.target.value })} placeholder={`مثلاً تسویه سهم شریک بابت ${partnerSettlement.periodLabel}`} /></label>
-                <div className="form-actions"><button disabled={!settlementEditingId && partnerSettlement.remaining <= 0}>{settlementEditingId ? "ثبت تغییرات" : "ثبت پرداخت"}</button>{settlementEditingId && <button type="button" className="secondary" onClick={resetSettlementForm}>انصراف</button>}</div>
+                <MoneyInput label="مبلغ پرداخت" value={Number(settlementForm.amount === "" ? investorSettlement.remaining : settlementForm.amount) * 1000} onValueChange={(value) => setSettlementForm({ ...settlementForm, amount: value == null ? "" : value / 1000 })} unit="هزار تومان" example="۵۰٬۰۰۰" />
+                <label className="full-field">توضیح پرداخت<textarea required value={settlementForm.note || ""} onChange={(event) => setSettlementForm({ ...settlementForm, note: event.target.value })} placeholder={`مثلاً پرداخت ماهانه سرمایه‌گذار بابت ${investorSettlement.periodLabel}`} /></label>
+                <div className="form-actions"><button disabled={!settlementEditingId && investorSettlement.remaining <= 0}>{settlementEditingId ? "ثبت تغییرات" : "ثبت پرداخت"}</button>{settlementEditingId && <button type="button" className="secondary" onClick={resetSettlementForm}>انصراف</button>}</div>
               </form>
             </Card>
           </div>
@@ -2227,9 +2232,10 @@ export default function CoffeeApp() {
           </div>
 
           <div className="card table">
-            <div className="table-heading"><h2>سوابق پرداخت سهم شریک</h2><p>این پرداخت‌ها هزینه عملیاتی نیستند؛ تسویه سهم سود ماه قبل‌اند.</p></div>
-            <div className="scroll"><table><thead><tr><th>ماه سود</th><th>تاریخ پرداخت</th><th>نرخ</th><th>مبنای سود</th><th>مبلغ</th><th>توضیح</th><th>عملیات</th></tr></thead><tbody>
-              {(data.partnerSettlements || []).length ? [...data.partnerSettlements].sort((a: R, b: R) => String(b.paymentDate || "").localeCompare(String(a.paymentDate || ""))).map((row: R) => <tr key={row.id}><td>{row.periodLabel || row.periodKey}</td><td>{toFaDate(row.paymentDate)}</td><td>{fm(row.rate)}٪</td><td>{moneyThousandLabel(row.profitBase)}</td><td>{moneyThousandLabel(row.amount)}</td><td>{row.note}</td><td><div className="row-actions"><button type="button" className="link" onClick={() => { setSettlementEditingId(String(row.id)); setSettlementForm({ ...row }); window.scrollTo({ top: 0, behavior: "smooth" }); }}>ویرایش</button><button type="button" className="link danger" onClick={() => { if (removeRecord("partnerSettlements", row, "این پرداخت شریک حذف شود؟ مانده تسویه دوباره محاسبه می‌شود.") && settlementEditingId === String(row.id)) resetSettlementForm(); }}>حذف</button></div></td></tr>) : <tr><td className="empty-row" colSpan={7}>هنوز پرداختی برای سهم شریک ثبت نشده است.</td></tr>}
+            <div className="table-heading"><h2>سوابق پرداخت ماهانه سرمایه‌گذار</h2><p>این پرداخت‌ها فقط وضعیت تسویه را ثبت می‌کنند؛ تعهد ۵۰ میلیون از قبل در سود قابل تقسیم همان ماه کسر شده است.</p></div>
+            {legacySettlementCount > 0 && <div className="legacy-settlement-note">{f(legacySettlementCount)} رکورد از مدل درصدی قبلی بایگانی شده و در محاسبات جدید دخالت ندارد.</div>}
+            <div className="scroll"><table><thead><tr><th>ماه تعهد</th><th>تاریخ پرداخت</th><th>تعهد ماهانه</th><th>مبلغ پرداخت</th><th>توضیح</th><th>عملیات</th></tr></thead><tbody>
+              {investorPaymentRows.length ? investorPaymentRows.map((row: R) => <tr key={row.id}><td>{row.periodLabel || row.periodKey}</td><td>{toFaDate(row.paymentDate)}</td><td>{moneyThousandLabel(row.fixedAmount)}</td><td>{moneyThousandLabel(row.amount)}</td><td>{row.note}</td><td><div className="row-actions"><button type="button" className="link" onClick={() => { setSettlementEditingId(String(row.id)); setSettlementForm({ ...row }); window.scrollTo({ top: 0, behavior: "smooth" }); }}>ویرایش</button><button type="button" className="link danger" onClick={() => { if (removeRecord("partnerSettlements", row, "این پرداخت سرمایه‌گذار حذف شود؟ مانده پرداخت دوباره محاسبه می‌شود.") && settlementEditingId === String(row.id)) resetSettlementForm(); }}>حذف</button></div></td></tr>) : <tr><td className="empty-row" colSpan={6}>هنوز پرداختی برای سرمایه‌گذار ثبت نشده است.</td></tr>}
             </tbody></table></div>
           </div>
         </>
@@ -2265,7 +2271,9 @@ export default function CoffeeApp() {
                   ["COGS با اثر افت ۱۲٪", -report.cogs],
                   ["سود ناخالص", report.grossProfit],
                   ["هزینه", -report.expenses],
-                  ["سود خالص عملکردی", report.operatingProfit],
+                  ["سود خالص قبل از سرمایه‌گذار", report.operatingProfit],
+                  ["تعهد ثابت سرمایه‌گذار", -report.partnerBalances.investorObligation],
+                  ["سود قابل تقسیم", report.partnerBalances.ownersPool],
                 ]}
               />
             </Card>
@@ -2273,7 +2281,7 @@ export default function CoffeeApp() {
               <Rows
                 r={[
                   ["سود کسب‌وکار", report.partnerBalances.businessProfit],
-                  [`کمیسیون شریک ${data.settings.partner}٪`, -report.partnerBalances.partnerCommission],
+                  [`پرداخت ثابت سرمایه‌گذار (${f(report.partnerBalances.investorMonths)} ماه)`, -report.partnerBalances.investorObligation],
                   [`سهم ایجادشده کاوه ${data.settings.split}٪`, report.partnerBalances.kavehEarned],
                   ["برداشت/خرید شخصی کاوه", -report.partnerBalances.kavehDeductions],
                   ["مانده کاوه", report.partnerBalances.kavehBalance],
@@ -3632,10 +3640,10 @@ export default function CoffeeApp() {
         ["phone1", "تلفن ۱"],
         ["phone2", "تلفن ۲"],
         ["thanks", "متن تشکر"],
+        ["investorName", "نام سرمایه‌گذار"],
       ],
       numbers: any = [
-        ["partner", "سهم شریک (%)"],
-        ["split", "سهم شما از مانده (%)"],
+        ["split", "سهم کاوه از سود قابل تقسیم (%)"],
         ["reminder", "یادآوری چک (روز)"],
       ],
       downloadBackup = (snapshot: R, suffix = "manual") => {
@@ -3743,7 +3751,7 @@ export default function CoffeeApp() {
                   <input
                     type="number"
                     min="0"
-                    max={k === "reminder" ? 365 : 100}
+                    max={k === "reminder" ? 365 : k === "split" ? 100 : undefined}
                     step="any"
                     value={data.settings[k]}
                     onChange={(e) =>
@@ -3751,13 +3759,32 @@ export default function CoffeeApp() {
                         k,
                         Math.min(
                           Math.max(+e.target.value || 0, 0),
-                          k === "reminder" ? 365 : 100,
+                          k === "reminder" ? 365 : k === "split" ? 100 : Number.MAX_SAFE_INTEGER,
                         ),
                       )
                     }
               />
             </label>
           ))}
+          <MoneyInput
+            label="اصل سرمایه دریافتی"
+            value={Number(data.settings.investorPrincipal || 0) * 1000}
+            onValueChange={(value) => set("investorPrincipal", value == null ? 0 : value / 1000)}
+            unit="هزار تومان"
+            example="۱٬۰۰۰٬۰۰۰"
+          />
+          <MoneyInput
+            label="پرداخت ثابت ماهانه سرمایه‌گذار"
+            value={Number(data.settings.investorMonthlyPayment || 0) * 1000}
+            onValueChange={(value) => set("investorMonthlyPayment", value == null ? 0 : value / 1000)}
+            unit="هزار تومان"
+            example="۵۰٬۰۰۰"
+          />
+          <JalaliDateInput
+            label="تاریخ شروع تعهد ماهانه سرمایه‌گذار"
+            value={data.settings.investorStartDate || ""}
+            onChange={(value) => set("investorStartDate", value)}
+          />
         </div>
         <div className="backup">
           <button

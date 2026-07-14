@@ -85,6 +85,10 @@ test("keeps desktop persistence sandboxed and private data out of source", async
   assert.match(payments, /buildPaymentLedger/);
   assert.match(coffeeApp, /undoAction/);
   assert.match(coffeeApp, /تا ۳۰ ثانیه امکان بازگردانی دارید/);
+  assert.match(coffeeApp, /investorMonthlyPayment/);
+  assert.match(coffeeApp, /پرداخت ثابت ماهانه سرمایه‌گذار/);
+  assert.match(coffeeApp, /سود قابل تقسیم ماه/);
+  assert.doesNotMatch(coffeeApp, /سهم شریک \(%\)|کمیسیون شریک|ثبت پرداخت سهم ۵٪ شریک/);
   assert.doesNotMatch([coffeeApp, invoiceModal, analytics].join("\n"), /میلیون تومان|م\.ت/);
   assert.match(coffeeApp, /aria-sort=/);
   assert.match(coffeeApp, /sortSupplierRows/);

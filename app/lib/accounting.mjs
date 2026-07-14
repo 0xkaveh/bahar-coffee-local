@@ -472,21 +472,90 @@ export function previousJalaaliMonthBounds(asOf) {
   };
 }
 
-/** Computes the 5% (or configured rate) prior-month partner obligation and payments. */
-export function calculatePartnerSettlement(data, { asOf } = {}) {
-  const bounds = previousJalaaliMonthBounds(asOf),
-    balances = calculatePartnerBalances(data, { from: bounds.from, to: bounds.to }),
-    rate = Math.min(Math.max(n(data?.settings?.partner), 0), 100),
-    amountDue = Math.max(balances.businessProfit, 0) * rate / 100,
+export const INVESTOR_PAYMENT_TYPE = "investor_monthly_fixed";
+
+/** Returns the current Solar-Hijri month and its Gregorian boundaries. */
+export function currentJalaaliMonthBounds(asOf) {
+  const date = validDate(asOf) ? asOf : new Date().toISOString().slice(0, 10),
+    [year, month, day] = date.split("-").map(Number),
+    current = toJalaali(year, month, day),
+    nextYear = current.jm === 12 ? current.jy + 1 : current.jy,
+    nextMonth = current.jm === 12 ? 1 : current.jm + 1,
+    startGregorian = toGregorian(current.jy, current.jm, 1),
+    nextGregorian = toGregorian(nextYear, nextMonth, 1),
+    from = `${startGregorian.gy}-${String(startGregorian.gm).padStart(2, "0")}-${String(startGregorian.gd).padStart(2, "0")}`,
+    nextStart = `${nextGregorian.gy}-${String(nextGregorian.gm).padStart(2, "0")}-${String(nextGregorian.gd).padStart(2, "0")}`,
+    endDate = new Date(`${nextStart}T00:00:00Z`);
+  endDate.setUTCDate(endDate.getUTCDate() - 1);
+  return {
+    asOf: date,
+    from,
+    to: endDate.toISOString().slice(0, 10),
+    dueDate: from,
+    periodKey: `${current.jy}-${String(current.jm).padStart(2, "0")}`,
+    periodLabel: `${jalaaliMonthNames[current.jm - 1]} ${current.jy}`,
+  };
+}
+
+/** Lists fixed investor obligations whose due dates fall inside a report period. */
+export function calculateInvestorObligation(data, { from, to } = {}) {
+  const monthlyAmount = Math.max(n(data?.settings?.investorMonthlyPayment), 0),
+    startDate = validDate(data?.settings?.investorStartDate)
+      ? data.settings.investorStartDate
+      : null,
+    effectiveTo = validDate(to) ? to : new Date().toISOString().slice(0, 10);
+  if (!monthlyAmount || !startDate || effectiveTo < startDate)
+    return { monthlyAmount, startDate, amount: 0, months: 0, obligations: [] };
+
+  const [startYear, startMonth, startDay] = startDate.split("-").map(Number),
+    [endYear, endMonth, endDay] = effectiveTo.split("-").map(Number),
+    startJ = toJalaali(startYear, startMonth, startDay),
+    endJ = toJalaali(endYear, endMonth, endDay),
+    obligations = [];
+  let year = startJ.jy,
+    month = startJ.jm;
+  while (year < endJ.jy || (year === endJ.jy && month <= endJ.jm)) {
+    const gregorian = toGregorian(year, month, 1),
+      monthStart = `${gregorian.gy}-${String(gregorian.gm).padStart(2, "0")}-${String(gregorian.gd).padStart(2, "0")}`,
+      dueDate = year === startJ.jy && month === startJ.jm ? startDate : monthStart;
+    if (inRange(dueDate, from, effectiveTo))
+      obligations.push({
+        periodKey: `${year}-${String(month).padStart(2, "0")}`,
+        periodLabel: `${jalaaliMonthNames[month - 1]} ${year}`,
+        dueDate,
+        amount: monthlyAmount,
+      });
+    month += 1;
+    if (month > 12) {
+      month = 1;
+      year += 1;
+    }
+  }
+  return {
+    monthlyAmount,
+    startDate,
+    amount: obligations.length * monthlyAmount,
+    months: obligations.length,
+    obligations,
+  };
+}
+
+/** Computes this Solar-Hijri month's fixed investor obligation and its payments. */
+export function calculateInvestorSettlement(data, { asOf } = {}) {
+  const bounds = currentJalaaliMonthBounds(asOf),
+    obligation = calculateInvestorObligation(data, { from: bounds.from, to: bounds.asOf }),
+    amountDue = obligation.obligations.find((row) => row.periodKey === bounds.periodKey)?.amount || 0,
     payments = (data?.partnerSettlements || [])
+      .filter((row) => row.paymentType === INVESTOR_PAYMENT_TYPE)
       .filter((row) => row.periodKey === bounds.periodKey)
       .filter((row) => !validDate(row.paymentDate) || row.paymentDate <= bounds.asOf),
     amountPaid = payments.reduce((sum, row) => sum + Math.max(amountMillion(row), 0), 0),
     remaining = Math.max(amountDue - amountPaid, 0);
   return {
     ...bounds,
-    rate,
-    netProfit: balances.businessProfit,
+    monthlyAmount: obligation.monthlyAmount,
+    principal: Math.max(n(data?.settings?.investorPrincipal), 0),
+    investorName: String(data?.settings?.investorName || "سرمایه‌گذار").trim() || "سرمایه‌گذار",
     amountDue,
     amountPaid,
     remaining,
@@ -495,6 +564,9 @@ export function calculatePartnerSettlement(data, { asOf } = {}) {
     status: amountDue <= 1e-9 ? "not_due" : remaining <= 1e-9 ? "paid" : amountPaid > 0 ? "partial" : "pending",
   };
 }
+
+/** @deprecated Kept for data/API compatibility; uses the fixed investor model. */
+export const calculatePartnerSettlement = calculateInvestorSettlement;
 
 const periodBounds = (asOf) => {
   const date = validDate(asOf) ? asOf : new Date().toISOString().slice(0, 10),
@@ -616,9 +688,9 @@ export function calculatePartnerBalances(
   }
 
   const businessProfit = revenue - cogs - businessExpenses,
-    partnerRate = Math.min(Math.max(n(data?.settings?.partner), 0), 100) / 100,
-    partnerCommission = Math.max(businessProfit, 0) * partnerRate,
-    ownersPool = businessProfit - partnerCommission,
+    investor = calculateInvestorObligation(data, { from, to }),
+    investorObligation = investor.amount,
+    ownersPool = businessProfit - investorObligation,
     kavehRate = Math.min(Math.max(n(data?.settings?.split), 0), 100) / 100,
     kavehEarned = ownersPool * kavehRate,
     tohidEarned = ownersPool - kavehEarned,
@@ -630,8 +702,10 @@ export function calculatePartnerBalances(
     cogs,
     businessExpenses,
     businessProfit,
-    partnerRate,
-    partnerCommission,
+    investorMonthlyPayment: investor.monthlyAmount,
+    investorObligation,
+    investorMonths: investor.months,
+    investorObligations: investor.obligations,
     ownersPool,
     kavehRate,
     kavehEarned,

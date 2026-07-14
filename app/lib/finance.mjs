@@ -673,19 +673,18 @@ export function calculateFinancials(data, { from, to } = {}) {
     );
   const settledRevenue = settledSales.reduce((sum, sale) => sum + sale._revenue, 0);
   const settledCogs = settledSales.reduce((sum, sale) => sum + sale._cogs, 0);
-  const distributable = Math.max(settledRevenue - settledCogs - expenses, 0);
-  const partnerRate = Math.max(n(data.settings?.partner), 0) / 100;
-  const ownerRate = Math.min(Math.max(n(data.settings?.split), 0), 100) / 100;
-  const partnerShare = distributable * partnerRate;
-  const remainder = Math.max(distributable - partnerShare, 0);
-  const ownerShare = remainder * ownerRate;
-  const brotherShare = remainder - ownerShare;
   const partnerBalances = calculatePartnerBalances(data, {
     from,
     to,
     revenue,
     cogs,
-  });
+  }),
+    distributableBeforeInvestor = Math.max(settledRevenue - settledCogs - expenses, 0),
+    investorObligation = partnerBalances.investorObligation,
+    distributable = Math.max(distributableBeforeInvestor - investorObligation, 0),
+    ownerRate = Math.min(Math.max(n(data.settings?.split), 0), 100) / 100,
+    ownerShare = distributable * ownerRate,
+    brotherShare = distributable - ownerShare;
 
   return {
     revenue,
@@ -703,9 +702,9 @@ export function calculateFinancials(data, { from, to } = {}) {
     pendingChecks,
     settledRevenue,
     settledCogs,
+    distributableBeforeInvestor,
+    investorObligation,
     distributable,
-    partnerShare,
-    remainder,
     ownerShare,
     brotherShare,
     partnerBalances,

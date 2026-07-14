@@ -2,8 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildCustomerLedger,
+  calculateInvestorObligation,
+  calculateInvestorSettlement,
   calculatePartnerBalances,
-  calculatePartnerSettlement,
   EXPENSE_CATEGORIES,
   getExpenseEffect,
   summarizeExpenses,
@@ -199,26 +200,50 @@ test("partner balances deduct business costs before split and personal draws aft
   close(balances.tohidBalance, 15.5);
 });
 
-test("calculates the prior Solar-Hijri month and tracks partial 5 percent settlement", () => {
+test("calculates Solar-Hijri month boundaries", () => {
   const bounds = previousJalaaliMonthBounds("2026-07-13");
   assert.equal(bounds.periodKey, "1405-03");
   assert.equal(bounds.from, "2026-05-22");
   assert.equal(bounds.to, "2026-06-21");
   assert.equal(bounds.dueDate, "2026-06-22");
 
-  const settlement = calculatePartnerSettlement({
-    sales: [{ id: 1, date: "2026-06-01", total: 100, cogsTotal: 40 }],
-    expenses: [{ date: "2026-06-02", amount: 10, category: "workshop" }],
+});
+
+test("deducts the fixed investor payment before owner split and tracks this month's payment", () => {
+  const data = {
+    sales: [{ id: 1, date: "2026-07-01", total: 200, cogsTotal: 80 }],
+    expenses: [
+      { date: "2026-07-02", amount: 20, category: "workshop" },
+      { date: "2026-07-03", amount: 10, category: "withdrawal_kaveh" },
+      { date: "2026-07-04", amount: 5, category: "withdrawal_tohid" },
+    ],
     purchases: [],
     partnerSettlements: [
-      { periodKey: "1405-03", paymentDate: "2026-06-22", amount: 1, note: "علی‌الحساب" },
+      { id: "fixed", paymentType: "investor_monthly_fixed", periodKey: "1405-04", paymentDate: "2026-07-05", amount: 20 },
+      { id: "legacy", periodKey: "1405-04", paymentDate: "2026-07-05", amount: 50, rate: 5 },
     ],
-    settings: { partner: 5, split: 50 },
-  }, { asOf: "2026-07-13" });
+    settings: {
+      investorName: "Investor",
+      investorPrincipal: 1000,
+      investorMonthlyPayment: 50,
+      investorStartDate: "2026-06-22",
+      split: 50,
+    },
+  };
+  const balances = calculatePartnerBalances(data, { from: "2026-06-22", to: "2026-07-13" }),
+    settlement = calculateInvestorSettlement(data, { asOf: "2026-07-13" }),
+    obligation = calculateInvestorObligation(data, { from: "2026-06-22", to: "2026-07-13" });
 
-  close(settlement.netProfit, 50);
-  close(settlement.amountDue, 2.5);
-  close(settlement.amountPaid, 1);
-  close(settlement.remaining, 1.5);
+  close(balances.businessProfit, 100);
+  close(balances.investorObligation, 50);
+  close(balances.ownersPool, 50);
+  close(balances.kavehEarned, 25);
+  close(balances.tohidEarned, 25);
+  close(balances.kavehBalance, 15);
+  close(balances.tohidBalance, 20);
+  assert.equal(obligation.months, 1);
+  close(settlement.amountDue, 50);
+  close(settlement.amountPaid, 20);
+  close(settlement.remaining, 30);
   assert.equal(settlement.status, "partial");
 });

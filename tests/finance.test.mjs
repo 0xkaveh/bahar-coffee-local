@@ -120,14 +120,14 @@ test("reconciles the agreed Bahar Coffee scenario", () => {
     ],
     checks: [{ id: 1, receivedDate: "2026-07-03", customer: "A", amount: 30, status: "نزد ما" }],
     expenses: [{ id: 1, date: "2026-07-03", amount: 32 }],
-    settings: { partner: 5, split: 50 },
+    settings: { investorMonthlyPayment: 50, investorStartDate: "2026-07-01", split: 50 },
   };
   const result = calculateFinancials(data);
   assert.deepEqual(result.settledSaleIds, [1, 2]);
   close(result.revenue, 210); close(result.cogs, 120); close(result.operatingProfit, 58);
   close(result.clearedCash, 150); close(result.receivables, 60); close(result.pendingChecks, 30);
-  close(result.distributable, 28); close(result.partnerShare, 1.4);
-  close(result.ownerShare, 13.3); close(result.brotherShare, 13.3);
+  close(result.distributableBeforeInvestor, 28); close(result.investorObligation, 50);
+  close(result.distributable, 0); close(result.ownerShare, 0); close(result.brotherShare, 0);
 });
 
 test("does not double count a check receipt and its cleared check", () => {
