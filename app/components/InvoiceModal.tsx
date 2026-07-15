@@ -54,6 +54,31 @@ export const getInvoiceNumber = (invoice: Row) => {
   return invoice.invoiceNumber || `BH-${date}-${stableHash(identity)}`;
 };
 
+const safeFilenamePart = (
+  value: unknown,
+  fallback: string,
+  maxLength = 70,
+) => {
+  const safe = String(value || "")
+    .normalize("NFKC")
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/[.\s]+$/g, "")
+    .trim();
+  return (safe || fallback).slice(0, maxLength).trim();
+};
+
+export const getInvoiceFilename = (invoice: Row, invoiceNumber: string) => {
+  const customer = safeFilenamePart(invoice.customer, "مشتری"),
+    jalaliDate = safeFilenamePart(
+      toFaDate(String(invoice.date || "")).replace(/\//g, "-"),
+      safeFilenamePart(invoice.date, "بدون تاریخ", 20),
+      20,
+    ),
+    number = safeFilenamePart(invoiceNumber, "فاکتور", 60);
+  return `${customer} - ${jalaliDate} - ${number}.png`;
+};
+
 const downloadBlob = (blob: Blob, filename: string) => {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
@@ -184,7 +209,7 @@ export default function InvoiceModal({
       .filter((account: Row) =>
         account.enabled !== false && account.showOnInvoice !== false && (account.card || account.iban),
       );
-  const filename = `${invoiceNumber}.png`;
+  const filename = getInvoiceFilename(invoice, invoiceNumber);
 
   useEffect(() => {
     const previousFocus = document.activeElement as HTMLElement | null;

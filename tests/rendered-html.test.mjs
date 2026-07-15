@@ -86,6 +86,9 @@ test("keeps desktop persistence sandboxed and private data out of source", async
   assert.match(invoiceModal, /toBlob/);
   assert.match(invoiceModal, /skipFonts:\s*true/);
   assert.match(invoiceModal, /downloadBlob/);
+  assert.match(invoiceModal, /getInvoiceFilename/);
+  assert.match(invoiceModal, /toFaDate\(String\(invoice\.date/);
+  assert.match(invoiceModal, /replace\(\/\\\/\/g, "-"\)/);
   assert.doesNotMatch(invoiceModal, /toPng/);
   assert.match(invoiceCss, /size:\s*A5 portrait/);
   assert.match(invoiceCss, /invoice-sheet--capture/);
