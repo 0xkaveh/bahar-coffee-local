@@ -69,6 +69,17 @@ test("keeps account-array values when no legacy fields exist", () => {
   assert.equal(accounts[0].accountHolder, "array holder");
 });
 
+test("preserves manual balance metadata while normalizing payment accounts", () => {
+  const settings = withPaymentAccounts({}, [{
+    id: "primary", bank: "ملی", card: "", iban: "", accountHolder: "توحید",
+    title: "حساب اصلی", openingDate: "2026-07-15", openingBalanceToman: 78_000_000,
+  }]), account = getPaymentAccounts(settings)[0];
+
+  assert.equal(account.title, "حساب اصلی");
+  assert.equal(account.openingDate, "2026-07-15");
+  assert.equal(account.openingBalanceToman, 78_000_000);
+});
+
 test("rejects malformed card and IBAN checksums", () => {
   const card = makeValidCard("123456789012345"), iban = makeValidIban("9990000000000000000001");
   assert.equal(isValidIranianCard(`${card.slice(0, -1)}${(Number(card.at(-1)) + 1) % 10}`), false);

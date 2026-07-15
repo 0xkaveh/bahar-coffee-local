@@ -27,7 +27,7 @@ test("server-renders the secure Bahar Coffee shell", async () => {
 });
 
 test("keeps desktop persistence sandboxed and private data out of source", async () => {
-  const [main, preload, desktopHtml, packageJson, gitignore, coffeeApp, invoiceModal, analytics, paymentAccounts, payments, currency, priceMonitor] =
+  const [main, preload, desktopHtml, packageJson, gitignore, coffeeApp, invoiceModal, analytics, financialControls, managementReports, paymentAccounts, payments, currency, priceMonitor] =
     await Promise.all([
       readFile(new URL("../desktop/main.mjs", import.meta.url), "utf8"),
       readFile(new URL("../desktop/preload.cjs", import.meta.url), "utf8"),
@@ -37,6 +37,8 @@ test("keeps desktop persistence sandboxed and private data out of source", async
       readFile(new URL("../app/components/CoffeeApp.tsx", import.meta.url), "utf8"),
       readFile(new URL("../app/components/InvoiceModal.tsx", import.meta.url), "utf8"),
       readFile(new URL("../app/components/Analytics.tsx", import.meta.url), "utf8"),
+      readFile(new URL("../app/components/FinancialControlCenter.tsx", import.meta.url), "utf8"),
+      readFile(new URL("../app/components/ManagementReports.tsx", import.meta.url), "utf8"),
       readFile(new URL("../app/lib/payment-accounts.mjs", import.meta.url), "utf8"),
       readFile(new URL("../app/lib/payments.mjs", import.meta.url), "utf8"),
       readFile(new URL("../app/lib/currency.mjs", import.meta.url), "utf8"),
@@ -88,7 +90,10 @@ test("keeps desktop persistence sandboxed and private data out of source", async
   assert.match(coffeeApp, /undoAction/);
   assert.match(coffeeApp, /تا ۳۰ ثانیه امکان بازگردانی دارید/);
   assert.match(coffeeApp, /investorMonthlyPayment/);
-  assert.match(coffeeApp, /پرداخت ثابت ماهانه سرمایه‌گذار/);
+  assert.match(financialControls, /مبلغ واقعاً دریافت‌شده/);
+  assert.match(financialControls, /سود ثابت ماهانه/);
+  assert.match(financialControls, /قرارداد پایان یافته/);
+  assert.match(managementReports, /تعهد سرمایه‌گذار/);
   assert.match(coffeeApp, /سود قابل تقسیم ماه/);
   assert.match(coffeeApp, /سود قابل اعتماد نیست/);
   assert.match(coffeeApp, /بهای دان مصرف‌شده با افت ۱۲٪/);

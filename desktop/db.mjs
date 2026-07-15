@@ -13,9 +13,14 @@ const requiredCollections = [
   "checks",
   "expenses",
 ];
-const optionalCollections = ["priceHistory", "supplierSources", "supplierQuotes"];
+const optionalCollections = [
+  "priceHistory", "supplierSources", "supplierQuotes", "partnerSettlements",
+  "investors", "investorPayments", "supplierBills", "supplierPayments",
+  "accountTransactions", "accountTransfers", "periodClosures", "auditLog",
+  "auditNotes", "trash", "adjustments",
+];
 const collections = [...requiredCollections, ...optionalCollections];
-export const CURRENT_SCHEMA_VERSION = 2;
+export const CURRENT_SCHEMA_VERSION = 3;
 const hash = (s) => crypto.createHash("sha256").update(s).digest("hex");
 export const isValidState = (s) =>
   s &&

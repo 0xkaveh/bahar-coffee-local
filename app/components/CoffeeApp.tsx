@@ -4,7 +4,9 @@ import Analytics from "./Analytics";
 import JalaliDateInput, { toFaDate } from "./JalaliDateInput";
 import MoneyInput from "./MoneyInput";
 import InvoiceModal, { getInvoiceNumber } from "./InvoiceModal";
-import { toGregorian, toJalaali } from "jalaali-js";
+import SystemLog from "./SystemLog";
+import ManagementReports, { type ManagementReportAction } from "./ManagementReports";
+import FinancialControlCenter from "./FinancialControlCenter";
 import { BAHAR_WORKSPACE_ID, supabase } from "../lib/supabase";
 import {
   calculateFinancials,
@@ -23,7 +25,6 @@ import {
   buildCustomerLedger,
   calculateInvestorSettlement,
   calculatePartnerBalances,
-  INVESTOR_PAYMENT_TYPE,
   EXPENSE_CATEGORIES,
   normalizeExpenseCategory,
   summarizeExpenses,
@@ -42,6 +43,14 @@ import {
   UNASSIGNED_DESTINATION_ID,
 } from "../lib/payments.mjs";
 import { formatTomanNumber } from "../lib/currency.mjs";
+import { withAudit } from "../lib/audit-log.mjs";
+import {
+  createPeriodCloseEvent,
+  createPeriodReopenEvent,
+  getPeriodLock,
+} from "../lib/management-reporting.mjs";
+import { preparePeriodClose } from "../lib/period-close.mjs";
+import { restoreInventoryError } from "../lib/mutation-guards.mjs";
 type R = Record<string, any>;
 const beans = [
   "روبوستا ویتنام",
@@ -74,7 +83,6 @@ const freshSaleItem = (): R => ({
   roastLevel: roastLevels[0],
   kg: "",
 });
-const pad2 = (n: number) => String(n).padStart(2, "0");
 const faCollator = new Intl.Collator("fa", { numeric: true, sensitivity: "base" });
 const supplierStatusSortValue = (row: R) => {
   if (row.fetchStatus === "error") return "خطای دریافت";
@@ -125,22 +133,8 @@ const freshForm = (): R => ({
   receivedDate: localIsoDate(),
   priceDate: localIsoDate(),
 });
-const reportWindow = (range: string) => {
-  if (range === "همه") return {};
-  const to = localIsoDate(),
-    now = new Date(`${to}T00:00:00Z`);
-  if (range === "هفته جاری") {
-    const start = new Date(now);
-    start.setUTCDate(start.getUTCDate() - ((start.getUTCDay() + 1) % 7));
-    return { from: localIsoDate(start), to };
-  }
-  const [year, month, day] = to.split("-").map(Number),
-    j = toJalaali(year, month, day),
-    startJ = range === "ماه جاری" ? [j.jy, j.jm, 1] : [j.jy, 1, 1],
-    g = toGregorian(startJ[0], startJ[1], startJ[2]);
-  return { from: `${g.gy}-${pad2(g.gm)}-${pad2(g.gd)}`, to };
-};
 const defaults: R = {
+  stateVersion: 3,
   purchases: [],
   roasts: [],
   products: [],
@@ -151,6 +145,17 @@ const defaults: R = {
   checks: [],
   expenses: [],
   partnerSettlements: [],
+  investors: [],
+  investorPayments: [],
+  supplierBills: [],
+  supplierPayments: [],
+  accountTransactions: [],
+  accountTransfers: [],
+  periodClosures: [],
+  auditLog: [],
+  auditNotes: [],
+  trash: [],
+  adjustments: [],
   priceHistory: [],
   supplierSources: [],
   supplierQuotes: [],
@@ -169,6 +174,9 @@ const defaults: R = {
     investorPrincipal: 1000,
     investorMonthlyPayment: 50,
     investorStartDate: "2026-07-14",
+    investorFunded: false,
+    workingCapitalMonths: 1,
+    workingCapitalManualReserve: 0,
     split: 50,
     reminder: 7,
   },
@@ -233,7 +241,31 @@ const migrate = (x: R) => {
         x.settings?.businessFa ||
         x.settings?.business ||
         defaults.settings.businessFa,
-    };
+    },
+    investors = Array.isArray(x.investors)
+      ? x.investors
+      : Number(mergedSettings.investorPrincipal || mergedSettings.investorMonthlyPayment) > 0
+        ? [{
+            id: "legacy-investor",
+            name: mergedSettings.investorName || "سرمایه‌گذار",
+            status: mergedSettings.investorFunded ? "received" : "pending",
+            expectedAmount: Number(mergedSettings.investorPrincipal || 0),
+            receivedAmount: mergedSettings.investorFunded
+              ? Number(mergedSettings.investorPrincipal || 0)
+              : 0,
+            returnType: "fixed",
+            monthlyFixedAmount: Number(mergedSettings.investorMonthlyPayment || 0),
+            monthlyRatePercent: Number(mergedSettings.investorPrincipal) > 0
+              ? Number(mergedSettings.investorMonthlyPayment || 0) /
+                Number(mergedSettings.investorPrincipal) * 100
+              : 0,
+            receivedDate: mergedSettings.investorFunded
+              ? mergedSettings.investorStartDate || ""
+              : "",
+            active: true,
+            note: "مهاجرت از نسخه قبلی؛ تا ثبت واریز واقعی، تعهدی از سود کم نمی‌شود.",
+          }]
+        : [];
   return {
     ...defaults,
     ...x,
@@ -249,6 +281,30 @@ const migrate = (x: R) => {
     supplierSources: Array.isArray(x.supplierSources) ? x.supplierSources : [],
     supplierQuotes: sanitizeSupplierQuotes(x.supplierQuotes),
     partnerSettlements: Array.isArray(x.partnerSettlements) ? x.partnerSettlements : [],
+    investors,
+    investorPayments: Array.isArray(x.investorPayments)
+      ? x.investorPayments
+      : Array.isArray(x.partnerSettlements)
+        ? x.partnerSettlements
+        : [],
+    supplierBills: Array.isArray(x.supplierBills)
+      ? x.supplierBills
+      : Array.isArray(x.supplierPayables)
+        ? x.supplierPayables
+        : [],
+    supplierPayments: Array.isArray(x.supplierPayments) ? x.supplierPayments : [],
+    accountTransactions: Array.isArray(x.accountTransactions) ? x.accountTransactions : [],
+    accountTransfers: Array.isArray(x.accountTransfers) ? x.accountTransfers : [],
+    periodClosures: Array.isArray(x.periodClosures)
+      ? x.periodClosures
+      : Array.isArray(x.monthClosures)
+        ? x.monthClosures
+        : [],
+    auditLog: Array.isArray(x.auditLog) ? x.auditLog : [],
+    auditNotes: Array.isArray(x.auditNotes) ? x.auditNotes : [],
+    trash: Array.isArray(x.trash) ? x.trash : [],
+    adjustments: Array.isArray(x.adjustments) ? x.adjustments : [],
+    stateVersion: 3,
     settings: withPaymentAccounts(mergedSettings, getPaymentAccounts(mergedSettings)),
   };
 };
@@ -298,10 +354,14 @@ const nav = [
   "فروش و فاکتورها",
   "دریافت‌ها",
   "گردش حساب‌ها",
+  "بدهی تأمین‌کنندگان",
+  "سرمایه‌گذاران",
   "چک‌ها",
-  "هزینه‌ها",
+  "خریدها و هزینه‌های کارگاه",
   "برداشت شرکا",
   "گزارش‌ها",
+  "بستن ماه",
+  "لاگ سیستم",
   "تنظیمات و بکاپ",
 ];
 const mergeSupplierDirectory = (
@@ -339,7 +399,6 @@ export default function CoffeeApp() {
     [editing, setEditing] = useState<{ collection: string; id: string } | null>(null),
     [msg, setMsg] = useState(""),
     [pcts, setPcts] = useState([70, 20, 10, 0]),
-    [reportRange, setReportRange] = useState("همه"),
     [selectedInvoice, setSelectedInvoice] = useState<R | null>(null),
     [undoAction, setUndoAction] = useState<{
       id: string;
@@ -369,17 +428,22 @@ export default function CoffeeApp() {
       from: "",
       to: "",
     });
-  const [settlementForm, setSettlementForm] = useState<R>(() => ({
-      paymentDate: localIsoDate(),
-      amount: "",
-      note: "",
-    })),
-    [settlementEditingId, setSettlementEditingId] = useState<string | null>(null);
   const desktopRevisionRef = useRef(0),
     cloudRevisionRef = useRef(0),
     applyingCloudStateRef = useRef(false),
     priceSyncingRef = useRef(false),
     restoreInProgressRef = useRef(false);
+  const commitData = useCallback((update: R | ((current: R) => R), context: R = {}) => {
+    setData((current: R) => {
+      const next = typeof update === "function" ? update(current) : update;
+      return withAudit(current, next, {
+        ...context,
+        actorId: session?.user?.id || null,
+        actorEmail: session?.user?.email || "سیستم",
+        source: context.source || "manual",
+      });
+    });
+  }, [session?.user?.email, session?.user?.id]);
 
   useEffect(() => {
     if (!mobileMenuOpen) return;
@@ -425,7 +489,7 @@ export default function CoffeeApp() {
         okCount = (result.results || []).filter((row: R) => row.status === "ok").length,
         errorCount = (result.results || []).length - okCount;
       if (restoreInProgressRef.current) return null;
-      setData((current: R) => ({
+      commitData((current: R) => ({
         ...current,
         supplierSources: mergeSupplierDirectory(
           current.supplierSources || [],
@@ -447,7 +511,11 @@ export default function CoffeeApp() {
               : current.settings?.lastSupplierSyncAt || "",
           lastSupplierSyncResults: result.results || [],
         },
-      }));
+      }), {
+        source: automatic ? "scheduled_supplier_sync" : "manual_supplier_sync",
+        summary: `قیمت تأمین‌کنندگان همگام شد: ${okCount} منبع موفق${errorCount ? ` و ${errorCount} منبع ناموفق` : ""}`,
+        bulkSummaryOnly: true,
+      });
       if (!automatic)
         setMsg(
           `به‌روزرسانی منابع: ${okCount} موفق${errorCount ? ` · ${errorCount} ناموفق` : ""}`,
@@ -460,7 +528,7 @@ export default function CoffeeApp() {
       priceSyncingRef.current = false;
       setPriceSyncing(false);
     }
-  }, []);
+  }, [commitData]);
   useEffect(() => {
     let active = true;
     void supabase.auth.getSession().then(({ data: authData }) => {
@@ -796,7 +864,22 @@ export default function CoffeeApp() {
       setEditing(null);
       setMsg("");
     },
+    closedPeriodForDate = (date: string) => {
+      if (!date) return null;
+      const lock = getPeriodLock(data, date);
+      return lock.locked
+        ? { ...lock.latest, ...lock.bounds, periodKey: lock.periodKey }
+        : null;
+    },
+    recordBusinessDate = (row: R) => String(
+      row.date || row.paymentDate || row.receivedDate || row.clearedDate || row.dueDate || "",
+    ),
     startEdit = (collection: string, row: R, values: R = row) => {
+      const closedPeriod = closedPeriodForDate(recordBusinessDate(row));
+      if (closedPeriod) {
+        setMsg(`این رکورد در ماه بسته‌شده ${closedPeriod.periodLabel || closedPeriod.periodKey} است؛ ابتدا ماه را با ثبت دلیل باز کنید.`);
+        return;
+      }
       setEditing({ collection, id: String(row.id) });
       setForm({
         ...freshForm(),
@@ -808,6 +891,11 @@ export default function CoffeeApp() {
       setMsg("در حال ویرایش؛ پس از اصلاح روی «ثبت تغییرات» بزنید");
     },
     removeRecord = (collection: string, row: R, warning = "این رکورد حذف شود؟") => {
+      const closedPeriod = closedPeriodForDate(recordBusinessDate(row));
+      if (closedPeriod) {
+        setMsg(`حذف از ماه بسته‌شده ${closedPeriod.periodLabel || closedPeriod.periodKey} مجاز نیست؛ ابتدا ماه را باز کنید.`);
+        return false;
+      }
       if (collection === "purchases") {
         const remainingKg = data.purchases
             .filter((item: R) => item.bean === row.bean && String(item.id) !== String(row.id))
@@ -832,24 +920,52 @@ export default function CoffeeApp() {
       const originalIndex = (data[collection] || []).findIndex(
           (item: R) => String(item.id) === String(row.id),
         ),
-        deletedRow = structuredClone(row);
-      setData((current: R) => ({
+        deletedRow = structuredClone(row),
+        trashId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-trash`;
+      commitData((current: R) => ({
         ...current,
         [collection]: (current[collection] || []).filter(
           (item: R) => String(item.id) !== String(row.id),
         ),
-      }));
+        trash: [...(current.trash || []), {
+          id: trashId,
+          collection,
+          entityId: String(row.id),
+          entityLabel: row.name || row.title || row.customer || row.product || row.bean || row.date || "رکورد",
+          originalIndex,
+          snapshot: deletedRow,
+          deletedAt: new Date().toISOString(),
+          deletedBy: session?.user?.email || "سیستم",
+        }],
+      }), { summary: `${row.name || row.title || row.customer || "رکورد"} حذف و به سطل بازیابی منتقل شد` });
       if (editing?.collection === collection && editing.id === String(row.id))
         resetForm();
-      offerUndo("رکورد حذف شد", () =>
-        setData((current: R) => {
+      offerUndo("رکورد حذف شد", () => {
+        const latest = latestDataRef.current,
+          lock = getPeriodLock(latest, recordBusinessDate(deletedRow)),
+          inventoryError = restoreInventoryError(latest, collection, deletedRow);
+        if (lock.locked) {
+          setMsg(`بازیابی متوقف شد؛ ماه ${lock.periodKey} بسته است. ابتدا ماه را با ثبت دلیل باز کنید.`);
+          return;
+        }
+        if (inventoryError) {
+          setMsg(inventoryError);
+          return;
+        }
+        commitData((current: R) => {
+          if (getPeriodLock(current, recordBusinessDate(deletedRow)).locked ||
+              restoreInventoryError(current, collection, deletedRow)) return current;
           const rows = [...(current[collection] || [])];
           if (rows.some((item: R) => String(item.id) === String(deletedRow.id)))
             return current;
           rows.splice(Math.max(0, Math.min(originalIndex, rows.length)), 0, deletedRow);
-          return { ...current, [collection]: rows };
-        }),
-      );
+          return {
+            ...current,
+            [collection]: rows,
+            trash: (current.trash || []).filter((item: R) => item.id !== trashId),
+          };
+        }, { actionOverride: "restore", summary: `${deletedRow.name || deletedRow.title || deletedRow.customer || "رکورد"} از سطل بازیابی شد` });
+      });
       setMsg("رکورد حذف شد؛ تا ۳۰ ثانیه امکان بازگردانی دارید");
       return true;
     },
@@ -864,8 +980,18 @@ export default function CoffeeApp() {
       </div>
     ),
     add = (key: string, r: R) => {
-      const activeEdit = editing?.collection === key ? editing : null;
-      setData((current: R) => {
+      const activeEdit = editing?.collection === key ? editing : null,
+        previous = activeEdit
+          ? (data[key] || []).find((item: R) => String(item.id) === activeEdit.id)
+          : null,
+        oldClosedPeriod = previous ? closedPeriodForDate(recordBusinessDate(previous)) : null,
+        newClosedPeriod = closedPeriodForDate(recordBusinessDate(r));
+      if (oldClosedPeriod || newClosedPeriod) {
+        const closedPeriod = oldClosedPeriod || newClosedPeriod;
+        setMsg(`ثبت یا اصلاح رکورد در ماه بسته‌شده ${closedPeriod.periodLabel || closedPeriod.periodKey} مجاز نیست.`);
+        return;
+      }
+      commitData((current: R) => {
         const previous = activeEdit
             ? (current[key] || []).find((item: R) => String(item.id) === activeEdit.id)
             : null,
@@ -892,9 +1018,245 @@ export default function CoffeeApp() {
             );
         }
         return next;
-      });
+      }, { summary: activeEdit ? "اطلاعات رکورد اصلاح شد" : "رکورد جدید ثبت شد" });
       resetForm();
       setMsg(activeEdit ? "تغییرات ذخیره شد" : "ذخیره شد");
+    },
+    restoreTrashRecord = (trashRow: R) => {
+      const snapshot = trashRow?.snapshot,
+        collection = String(trashRow?.collection || ""),
+        closedPeriod = closedPeriodForDate(recordBusinessDate(snapshot || {}));
+      if (!snapshot || !collection) return setMsg("نسخه حذف‌شده معتبر نیست");
+      if (closedPeriod)
+        return setMsg(`این رکورد متعلق به ماه بسته‌شده ${closedPeriod.periodLabel || closedPeriod.periodKey} است؛ ابتدا ماه را باز کنید.`);
+      const inventoryError = restoreInventoryError(data, collection, snapshot);
+      if (inventoryError) return setMsg(inventoryError);
+      commitData((current: R) => {
+        if (getPeriodLock(current, recordBusinessDate(snapshot)).locked ||
+            restoreInventoryError(current, collection, snapshot)) return current;
+        if (collection === "paymentAccounts") {
+          const accounts = getPaymentAccounts(current.settings);
+          if (accounts.some((row: R) => String(row.id) === String(snapshot.id))) return current;
+          accounts.splice(Math.max(0, Math.min(Number(trashRow.originalIndex) || 0, accounts.length)), 0, snapshot);
+          return {
+            ...current,
+            settings: withPaymentAccounts(current.settings, accounts),
+            trash: (current.trash || []).filter((row: R) => row.id !== trashRow.id),
+          };
+        }
+        const rows = [...(current[collection] || [])];
+        if (rows.some((row: R) => String(row.id) === String(snapshot.id))) return current;
+        rows.splice(Math.max(0, Math.min(Number(trashRow.originalIndex) || 0, rows.length)), 0, snapshot);
+        const next: R = {
+          ...current,
+          [collection]: rows,
+          trash: (current.trash || []).filter((row: R) => row.id !== trashRow.id),
+        };
+        if (collection === "priceHistory") {
+          const product = current.products.find((row: R) =>
+            String(row.id) === String(snapshot.productId) || row.name === snapshot.product,
+          );
+          if (product) {
+            const price = getEffectiveProductPrice(rows, product, product.price, localIsoDate()).price;
+            next.products = current.products.map((row: R) =>
+              String(row.id) === String(product.id) ? { ...row, price } : row,
+            );
+          }
+        }
+        return next;
+      }, { actionOverride: "restore", summary: `${trashRow.entityLabel || "رکورد"} از سطل بازیابی شد` });
+      setMsg("رکورد با موفقیت بازیابی شد");
+    },
+    validateFinancialRow = (collection: string, row: R) => {
+      const amountToman = Number(row.amountToman ?? row.totalToman ?? 0),
+        date = recordBusinessDate(row);
+      if (["accountTransactions", "supplierBills", "supplierPayments", "investorPayments"].includes(collection) && !isIsoDate(date))
+        throw new Error("تاریخ معتبر الزامی است");
+      if (["accountTransactions", "supplierPayments", "investorPayments"].includes(collection) && !(amountToman > 0))
+        throw new Error("مبلغ باید بیشتر از صفر باشد");
+      if (collection === "accountTransactions" && !getPaymentAccounts(data.settings).some((account: R) => String(account.id) === String(row.accountId)))
+        throw new Error("حساب معتبر را انتخاب کنید");
+      if (collection === "supplierBills") {
+        if (!String(row.supplier || "").trim() || !(Number(row.totalToman) > 0))
+          throw new Error("نام تأمین‌کننده و مبلغ کل مثبت الزامی است");
+        if (!isIsoDate(row.dueDate) || row.dueDate < row.date)
+          throw new Error("سررسید معتبر و بعد از تاریخ صورتحساب الزامی است");
+      }
+      if (collection === "supplierPayments") {
+        if (!String(row.supplier || "").trim())
+          throw new Error("تأمین‌کننده پرداخت را مشخص کنید");
+        if (row.billId) {
+          const linkedBill = (data.supplierBills || []).find((bill: R) => String(bill.id) === String(row.billId)),
+            normalizeSupplier = (value: unknown) => String(value || "").replace(/\u200c/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
+          if (!linkedBill) throw new Error("صورتحساب متصل پیدا نشد؛ صورتحساب معتبر را انتخاب کنید");
+          if (normalizeSupplier(linkedBill.supplier) !== normalizeSupplier(row.supplier))
+            throw new Error("تأمین‌کننده پرداخت باید با صورتحساب متصل یکسان باشد");
+        }
+      }
+      if (collection === "investors") {
+        if (!String(row.name || "").trim()) throw new Error("نام سرمایه‌گذار الزامی است");
+        const status = String(row.status || "pending"),
+          received = Number(row.receivedAmountToman || 0),
+          fixed = Number(row.monthlyFixedAmountToman || 0),
+          rate = Number(row.monthlyRatePercent || 0);
+        if (status === "received" && (!(received > 0) || !isIsoDate(row.receivedDate)))
+          throw new Error("برای فعال‌شدن تعهد، مبلغ و تاریخ واریز واقعی الزامی است");
+        if (status === "closed" && (!isIsoDate(row.receivedDate) || !(received > 0) || !isIsoDate(row.closedDate) || row.closedDate < row.receivedDate))
+          throw new Error("برای قرارداد پایان‌یافته، مبلغ و تاریخ دریافت و تاریخ پایان معتبر الزامی است");
+        if ((status === "received" || status === "closed") && (row.returnType === "fixed" ? !(fixed > 0) : !(rate > 0)))
+          throw new Error("مبلغ ثابت یا درصد ماهانه باید بیشتر از صفر باشد");
+      }
+      if (collection === "investorPayments") {
+        if (!(data.investors || []).some((investor: R) => String(investor.id) === String(row.investorId)))
+          throw new Error("سرمایه‌گذار معتبر را انتخاب کنید");
+        if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(row.periodKey || "")))
+          throw new Error("دوره شمسی باید مانند ۱۴۰۵-۰۴ باشد");
+      }
+    },
+    upsertFinancialRecord = (collection: string, row: R) => {
+      validateFinancialRow(collection, row);
+      const previous = (data[collection] || []).find((item: R) => String(item.id) === String(row.id)),
+        oldLock = previous ? closedPeriodForDate(recordBusinessDate(previous)) : null,
+        newLock = closedPeriodForDate(recordBusinessDate(row));
+      if (oldLock || newLock)
+        throw new Error(`ماه ${oldLock?.periodKey || newLock?.periodKey} بسته است؛ ابتدا با ثبت دلیل بازگشایی کنید`);
+      commitData((current: R) => {
+        const next = {
+          ...current,
+          [collection]: (current[collection] || []).some((item: R) => String(item.id) === String(row.id))
+            ? (current[collection] || []).map((item: R) => String(item.id) === String(row.id) ? { ...item, ...row, id: item.id } : item)
+            : [...(current[collection] || []), row],
+        };
+        if (collection === "supplierBills" && previous && previous.supplier !== row.supplier)
+          next.supplierPayments = (current.supplierPayments || []).map((payment: R) =>
+            String(payment.billId) === String(row.id) ? { ...payment, supplier: row.supplier } : payment,
+          );
+        return next;
+      }, { summary: `${previous ? "اصلاح" : "ثبت"} ${row.name || row.supplier || row.counterparty || row.note || "رکورد مالی"}` });
+    },
+    deleteFinancialRecord = (collection: string, row: R) => {
+      if (collection === "paymentAccounts") {
+        const accountId = String(row.id),
+          hasReferences = [
+            ...(data.accountTransactions || []).map((item: R) => item.accountId || item.paymentAccountId),
+            ...(data.receipts || []).map((item: R) => item.paymentAccountId || item.accountId),
+            ...(data.checks || []).map((item: R) => item.paymentAccountId || item.accountId),
+            ...(data.supplierPayments || []).map((item: R) => item.accountId || item.paymentAccountId),
+            ...(data.investorPayments || []).map((item: R) => item.accountId || item.paymentAccountId),
+            ...(data.accountTransfers || []).flatMap((item: R) => [item.fromAccountId, item.toAccountId]),
+          ].some((reference) => String(reference || "") === accountId);
+        if (hasReferences)
+          throw new Error("این حساب سابقه گردش، دریافت یا پرداخت دارد و حذف آن باعث قطع مسیر حسابرسی می‌شود؛ در صورت نیاز نمایش آن را غیرفعال کنید");
+      }
+      if (collection === "investors" && (data.investorPayments || []).some((item: R) => String(item.investorId) === String(row.id)))
+        throw new Error("این سرمایه‌گذار سابقه پرداخت دارد؛ ابتدا پرداخت‌ها را اصلاح یا حذف کنید");
+      if (collection === "supplierBills" && (data.supplierPayments || []).some((item: R) => String(item.billId) === String(row.id)))
+        throw new Error("این صورتحساب پرداخت متصل دارد؛ ابتدا پرداخت‌ها را اصلاح یا حذف کنید");
+      const lock = closedPeriodForDate(recordBusinessDate(row));
+      if (lock) throw new Error(`این رکورد در ماه بسته ${lock.periodKey} است`);
+      const rows = collection === "paymentAccounts" ? getPaymentAccounts(data.settings) : (data[collection] || []),
+        originalIndex = rows.findIndex((item: R) => String(item.id) === String(row.id)),
+        snapshot = structuredClone(row),
+        trashId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-trash`,
+        trashRow = {
+          id: trashId,
+          collection,
+          entityId: String(row.id),
+          entityLabel: row.name || row.supplier || row.counterparty || row.title || "رکورد مالی",
+          originalIndex,
+          snapshot,
+          deletedAt: new Date().toISOString(),
+          deletedBy: session?.user?.email || "سیستم",
+        };
+      commitData((current: R) => {
+        if (collection === "paymentAccounts") {
+          const accounts = getPaymentAccounts(current.settings).filter((item: R) => String(item.id) !== String(row.id));
+          return { ...current, settings: withPaymentAccounts(current.settings, accounts), trash: [...(current.trash || []), trashRow] };
+        }
+        return {
+          ...current,
+          [collection]: (current[collection] || []).filter((item: R) => String(item.id) !== String(row.id)),
+          trash: [...(current.trash || []), trashRow],
+        };
+      }, { summary: `${trashRow.entityLabel} حذف و به سطل بازیابی منتقل شد` });
+      offerUndo(`${trashRow.entityLabel} حذف شد`, () => {
+        const lockNow = getPeriodLock(latestDataRef.current, recordBusinessDate(snapshot));
+        if (lockNow.locked) {
+          setMsg(`بازیابی متوقف شد؛ ماه ${lockNow.periodKey} بسته است. ابتدا ماه را با ثبت دلیل باز کنید.`);
+          return;
+        }
+        commitData((current: R) => {
+          if (getPeriodLock(current, recordBusinessDate(snapshot)).locked) return current;
+          if (collection === "paymentAccounts") {
+            const accounts = getPaymentAccounts(current.settings);
+            if (!accounts.some((item: R) => String(item.id) === String(snapshot.id)))
+              accounts.splice(Math.max(0, Math.min(originalIndex, accounts.length)), 0, snapshot);
+            return { ...current, settings: withPaymentAccounts(current.settings, accounts), trash: (current.trash || []).filter((item: R) => item.id !== trashId) };
+          }
+          const restored = [...(current[collection] || [])];
+          if (!restored.some((item: R) => String(item.id) === String(snapshot.id)))
+            restored.splice(Math.max(0, Math.min(originalIndex, restored.length)), 0, snapshot);
+          return { ...current, [collection]: restored, trash: (current.trash || []).filter((item: R) => item.id !== trashId) };
+        }, { actionOverride: "restore", summary: `${trashRow.entityLabel} بازیابی شد` });
+      });
+    },
+    updatePaymentAccountControl = (account: R) => {
+      if (!String(account.title || account.bank || "").trim()) throw new Error("نام حساب یا بانک الزامی است");
+      if (!isIsoDate(account.openingDate)) throw new Error("تاریخ مانده افتتاحیه معتبر نیست");
+      if (!Number.isFinite(Number(account.openingBalanceToman))) throw new Error("مانده افتتاحیه معتبر نیست");
+      const lock = closedPeriodForDate(account.openingDate);
+      if (lock) throw new Error(`تاریخ مانده در ماه بسته ${lock.periodKey} است`);
+      commitData((current: R) => {
+        const accounts = getPaymentAccounts(current.settings),
+          index = accounts.findIndex((row: R) => String(row.id) === String(account.id));
+        if (index >= 0) accounts[index] = { ...accounts[index], ...account };
+        else accounts.push(account);
+        return { ...current, settings: withPaymentAccounts(current.settings, accounts) };
+      }, { summary: `مانده و اطلاعات حساب «${account.title || account.bank}» اصلاح شد` });
+    },
+    updateWorkingCapitalControl = (reserve: R) => {
+      const keys = ["fixedAmountToman", "greenBeanBudgetToman", "workshopBudgetToman", "safetyBufferToman"];
+      if (keys.some((key) => !Number.isFinite(Number(reserve[key])) || Number(reserve[key]) < 0))
+        throw new Error("همه اجزای ذخیره باید عدد صفر یا مثبت باشند");
+      commitData((current: R) => ({
+        ...current,
+        settings: { ...current.settings, workingCapitalReserve: { ...reserve } },
+      }), { summary: "سیاست ذخیره سرمایه در گردش اصلاح شد" });
+    },
+    closeAccountingPeriod = (periodKey: string, note: string) => {
+      const readiness = preparePeriodClose(data, { periodKey });
+      if (readiness.bounds.to >= localIsoDate())
+        throw new Error("ماه هنوز در تهران به پایان نرسیده است؛ بستن دوره از روز بعد ممکن می‌شود");
+      if (!readiness.ready)
+        throw new Error(`ماه بسته نشد: ${readiness.blockers.map((row: R) => row.message).join("؛ ")}`);
+      const closedAt = new Date().toISOString();
+      const event = createPeriodCloseEvent(data, {
+          periodKey,
+          closedAt,
+          closedBy: session?.user?.email || "سیستم",
+          note,
+          snapshot: {
+            ...readiness.snapshot,
+            createdAt: closedAt,
+            warnings: readiness.warnings,
+          },
+        });
+      commitData((current: R) => ({ ...current, periodClosures: [...(current.periodClosures || []), event] }), {
+        summary: `ماه ${periodKey} بسته و اعداد آن قفل شد`,
+      });
+      setMsg(`ماه ${periodKey} با موفقیت بسته شد`);
+    },
+    reopenAccountingPeriod = (periodKey: string, reason: string) => {
+      const event = createPeriodReopenEvent(data, {
+        periodKey,
+        reopenedAt: new Date().toISOString(),
+        reopenedBy: session?.user?.email || "سیستم",
+        reason,
+      });
+      commitData((current: R) => ({ ...current, periodClosures: [...(current.periodClosures || []), event] }), {
+        summary: `ماه ${periodKey} با دلیل «${reason}» بازگشایی شد`,
+      });
+      setMsg(`ماه ${periodKey} بازگشایی شد`);
     },
     inp = (n: string, l: string, type = "text") =>
       type === "date" ? (
@@ -1113,6 +1475,8 @@ export default function CoffeeApp() {
     </main>
   );
   function Page() {
+    if (page === "لاگ سیستم")
+      return <SystemLog events={data.auditLog || []} trash={data.trash || []} onRestore={restoreTrashRecord} />;
     if (page === "داشبورد") {
       const saleLineRows = data.sales.flatMap((sale: R) =>
           getSaleItems(sale).map((item: R) => ({ ...item, customer: sale.customer, date: sale.date })),
@@ -1190,7 +1554,7 @@ export default function CoffeeApp() {
           <div className="dashboard-finance-strip">
             <KpiCard label="بهای دان مصرف‌شده با افت ۱۲٪" value={monthlyPartnerBalances.cogsComplete ? moneyThousandLabel(monthlyPartnerBalances.cogs) : "ناقص"} tone={monthlyPartnerBalances.cogsComplete ? "" : "danger"} />
             <KpiCard label="سود پس از بهای دان و هزینه‌ها" value={monthlyPartnerBalances.cogsComplete ? moneyThousandLabel(monthlyPartnerBalances.businessProfit) : "قابل محاسبه نیست"} tone={monthlyPartnerBalances.businessProfit < 0 ? "danger" : ""} />
-            <KpiCard label="تعهد ثابت سرمایه‌گذار" value={moneyThousandLabel(monthlyPartnerBalances.investorObligation)} />
+            <KpiCard label="تعهد سرمایه‌گذارِ دریافت‌شده" value={moneyThousandLabel(monthlyPartnerBalances.investorObligation)} />
             <KpiCard label="مانده واقعی ماه کاوه" value={monthlyPartnerBalances.cogsComplete ? moneyThousandLabel(monthlyPartnerBalances.kavehBalance) : "قابل محاسبه نیست"} tone={monthlyPartnerBalances.kavehBalance < 0 ? "danger" : "success"} />
             <KpiCard label="مانده واقعی ماه توحید" value={monthlyPartnerBalances.cogsComplete ? moneyThousandLabel(monthlyPartnerBalances.tohidBalance) : "قابل محاسبه نیست"} tone={monthlyPartnerBalances.tohidBalance < 0 ? "danger" : "success"} />
             <KpiCard label="خرج نقدی ماه (با خرید دان)" value={moneyThousandLabel(expenseSummary.month.totalCashOutflow)} />
@@ -1205,14 +1569,14 @@ export default function CoffeeApp() {
           <button
             type="button"
             className={`partner-reminder ${investorSettlement.remaining > 0 ? "pending" : "paid"}`}
-            onClick={() => { resetForm(); setPage("برداشت شرکا"); }}
+            onClick={() => { resetForm(); setPage("سرمایه‌گذاران"); }}
           >
-            <span>پرداخت ثابت {investorSettlement.investorName} برای {investorSettlement.periodLabel}</span>
-            <b>{investorSettlement.amountDue <= 0 ? "تعهد هنوز شروع نشده" : investorSettlement.remaining > 0 ? `${moneyThousandLabel(investorSettlement.remaining)} پرداخت‌نشده` : "پرداخت کامل شده"}</b>
+            <span>وضعیت {investorSettlement.investorName} برای {investorSettlement.periodLabel}</span>
+            <b>{investorSettlement.amountDue <= 0 ? "سرمایه‌ای دریافت نشده؛ تعهد صفر است" : investorSettlement.remaining > 0 ? `${moneyThousandLabel(investorSettlement.remaining)} پرداخت‌نشده` : "پرداخت کامل شده"}</b>
           </button>
           <div className="dashboard-actions" aria-label="دسترسی سریع">
             <button type="button" onClick={() => { resetForm(); setPage("مطالبات و بدهکاران"); }}>پیگیری بدهکاران</button>
-            <button type="button" onClick={() => { resetForm(); setPage("هزینه‌ها"); }}>ثبت هزینه مشترک</button>
+            <button type="button" onClick={() => { resetForm(); setPage("خریدها و هزینه‌های کارگاه"); }}>ثبت خرید یا هزینه کارگاه</button>
             <button type="button" onClick={() => { resetForm(); setPage("برداشت شرکا"); }}>برداشت کاوه / توحید</button>
             <button type="button" onClick={() => { resetForm(); setPage("خرید دان سبز"); }}>ثبت خرید دان سبز</button>
           </div>
@@ -1319,8 +1683,19 @@ export default function CoffeeApp() {
             <>
               {inp("date", "تاریخ", "date")}
               {sel("bean", "دانه", beans)}
+              {inp("supplier", "تأمین‌کننده")}
               {inp("kg", "وزن", "number")}
               {inp("unitPriceThousand", "قیمت هر کیلو", "money-thousand")}
+              <label>وضعیت تسویه
+                <select value={form.paymentStatus || "paid"} onChange={(event) => setForm({ ...form, paymentStatus: event.target.value })}>
+                  <option value="paid">پرداخت کامل</option>
+                  <option value="unpaid">بدهی کامل</option>
+                  <option value="partial">پرداخت بخشی</option>
+                </select>
+              </label>
+              {(form.paymentStatus === "unpaid" || form.paymentStatus === "partial") && inp("dueDate", "سررسید پرداخت", "date")}
+              {form.paymentStatus === "partial" && inp("paidAmount", "مبلغ پرداخت‌شده", "money-million")}
+              {inp("invoiceNumber", "شماره فاکتور تأمین‌کننده")}
               <label>
                 مبلغ کل (تومان)
                 <input
@@ -1337,15 +1712,24 @@ export default function CoffeeApp() {
           save={() => {
             const bean = form.bean || beans[0],
               kg = +form.kg,
+              supplier = String(form.supplier || "").trim(),
+              paymentStatus = form.paymentStatus || "paid",
+              purchaseTotal = (kg * +form.unitPriceThousand) / 1000,
+              paidAmount = paymentStatus === "paid"
+                ? purchaseTotal
+                : paymentStatus === "partial" ? Number(form.paidAmount || 0) : 0,
               oldPurchase = editing?.collection === "purchases"
                 ? data.purchases.find((row: R) => String(row.id) === editing.id)
                 : null;
             if (
               !isIsoDate(form.date) ||
               !(kg > 0) ||
-              !(+form.unitPriceThousand > 0)
+              !(+form.unitPriceThousand > 0) ||
+              !supplier ||
+              paidAmount < 0 || paidAmount > purchaseTotal ||
+              ((paymentStatus === "unpaid" || paymentStatus === "partial") && !isIsoDate(form.dueDate))
             )
-              return setMsg("تاریخ شمسی معتبر، وزن و مبلغ مثبت الزامی است");
+              return setMsg("تاریخ، تأمین‌کننده، وزن، مبلغ مثبت و در خرید اعتباری سررسید معتبر الزامی است");
             if (isLikelyTomanEnteredAsThousand(form.unitPriceThousand))
               return setMsg(thousandTomanHint);
             for (const affectedBean of new Set([oldPurchase?.bean, bean].filter(Boolean))) {
@@ -1363,28 +1747,45 @@ export default function CoffeeApp() {
             add("purchases", {
               date: form.date,
               bean,
+              supplier,
               kg,
               unitPriceToman: Math.round(+form.unitPriceThousand * 1000),
               totalToman: Math.round(kg * +form.unitPriceThousand * 1000),
-              total: (kg * +form.unitPriceThousand) / 1000,
+              total: purchaseTotal,
+              paymentStatus,
+              payableTracked: true,
+              dueDate: paymentStatus === "paid" ? "" : form.dueDate,
+              paidAmount,
+              paidAmountToman: Math.round(paidAmount * 1_000_000),
+              invoiceNumber: String(form.invoiceNumber || "").trim(),
             });
           }}
           heads={[
             "تاریخ",
             "دانه",
+            "تأمین‌کننده",
             "وزن",
             "قیمت/kg (تومان)",
             "مبلغ کل (تومان)",
+            "تسویه",
             "عملیات",
           ]}
           rows={data.purchases.map((x: R) => [
             toFaDate(x.date),
             x.bean,
+            x.supplier || "—",
             x.kg,
             fThousandToman(
               x.unitPriceToman || Math.round((x.total * 1e6) / x.kg),
             ),
             fMoneyThousand(x.totalToman ? x.totalToman / 1e6 : x.total),
+            x.paymentStatus === "paid"
+              ? "پرداخت کامل"
+              : x.paymentStatus === "partial"
+                ? `باقی‌مانده تا ${x.dueDate ? toFaDate(x.dueDate) : "—"}`
+                : x.paymentStatus === "unpaid"
+                  ? `بدهی تا ${x.dueDate ? toFaDate(x.dueDate) : "—"}`
+                  : "نیازمند تعیین وضعیت",
             rowActions(
               "purchases",
               x,
@@ -1874,7 +2275,50 @@ export default function CoffeeApp() {
         </>
       );
     }
-    if (page === "گردش حساب‌ها") return PaymentAccountsLedger();
+    if (page === "گردش حساب‌ها") return <>
+      <FinancialControlCenter
+        data={data}
+        section="accounts"
+        onUpsert={upsertFinancialRecord}
+        onDelete={deleteFinancialRecord}
+        onUpdatePaymentAccount={updatePaymentAccountControl}
+        onUpdateWorkingCapital={updateWorkingCapitalControl}
+        onClosePeriod={closeAccountingPeriod}
+        onReopenPeriod={reopenAccountingPeriod}
+      />
+      <div className="linked-ledger-divider"><span>دریافت‌های ثبت‌شده در فاکتورها و چک‌ها</span></div>
+      {PaymentAccountsLedger()}
+    </>;
+    if (page === "بدهی تأمین‌کنندگان") return <FinancialControlCenter
+      data={data}
+      section="suppliers"
+      onUpsert={upsertFinancialRecord}
+      onDelete={deleteFinancialRecord}
+      onUpdatePaymentAccount={updatePaymentAccountControl}
+      onUpdateWorkingCapital={updateWorkingCapitalControl}
+      onClosePeriod={closeAccountingPeriod}
+      onReopenPeriod={reopenAccountingPeriod}
+    />;
+    if (page === "سرمایه‌گذاران") return <FinancialControlCenter
+      data={data}
+      section="investors"
+      onUpsert={upsertFinancialRecord}
+      onDelete={deleteFinancialRecord}
+      onUpdatePaymentAccount={updatePaymentAccountControl}
+      onUpdateWorkingCapital={updateWorkingCapitalControl}
+      onClosePeriod={closeAccountingPeriod}
+      onReopenPeriod={reopenAccountingPeriod}
+    />;
+    if (page === "بستن ماه") return <FinancialControlCenter
+      data={data}
+      section="periods"
+      onUpsert={upsertFinancialRecord}
+      onDelete={deleteFinancialRecord}
+      onUpdatePaymentAccount={updatePaymentAccountControl}
+      onUpdateWorkingCapital={updateWorkingCapitalControl}
+      onClosePeriod={closeAccountingPeriod}
+      onReopenPeriod={reopenAccountingPeriod}
+    />;
     if (page === "چک‌ها") {
       const paymentDestinations = getPaymentDestinations(data.settings),
         bankDestinations = paymentDestinations.filter((destination: R) => destination.type === "bank"),
@@ -1973,31 +2417,40 @@ export default function CoffeeApp() {
               key={`${x.id}-status`}
               value={x.status}
               onChange={(e) => {
-                const status = e.target.value;
+                const status = e.target.value,
+                  nextClearedDate = status === "وصول‌شده" ? x.clearedDate || localIsoDate() : "",
+                  lockedDates = [x.receivedDate, x.clearedDate, nextClearedDate]
+                    .filter(Boolean)
+                    .map((date) => closedPeriodForDate(String(date)))
+                    .filter(Boolean);
+                if (lockedDates.length) {
+                  setMsg(`تغییر وضعیت این چک روی ماه بسته‌شده ${lockedDates[0].periodLabel || lockedDates[0].periodKey} اثر می‌گذارد؛ ابتدا ماه را با ثبت دلیل باز کنید.`);
+                  return;
+                }
                 if (status === "وصول‌شده" && !x.paymentAccountId) {
                   startEdit("checks", x, {
                     ...x,
                     status,
-                    clearedDate: x.clearedDate || localIsoDate(),
+                    clearedDate: nextClearedDate,
                   });
                   setMsg("برای ثبت وصول، حساب مقصد را انتخاب و تغییرات را ذخیره کنید");
                   return;
                 }
-                setData({
-                  ...data,
-                  checks: data.checks.map((check: R) =>
+                commitData((current: R) => ({
+                  ...current,
+                  checks: current.checks.map((check: R) =>
                     check.id === x.id
                       ? {
                           ...check,
                           status,
                           clearedDate:
                             status === "وصول‌شده"
-                              ? check.clearedDate || localIsoDate()
+                              ? nextClearedDate
                               : "",
                         }
                       : check,
                   ),
-                });
+                }), { summary: `وضعیت چک ${x.checkNumber || x.trackingRef || ""} به «${status}» تغییر کرد` });
               }}
             >
               <option>نزد ما</option>
@@ -2012,7 +2465,7 @@ export default function CoffeeApp() {
         />
       );
     }
-    if (page === "هزینه‌ها") {
+    if (page === "خریدها و هزینه‌های کارگاه") {
       const categories: R = {
           [EXPENSE_CATEGORIES.WORKSHOP]: "هزینه‌های کارگاه",
           [EXPENSE_CATEGORIES.REPAIRS]: "تعمیرات",
@@ -2021,6 +2474,17 @@ export default function CoffeeApp() {
           [EXPENSE_CATEGORIES.SHIPPING]: "هزینه ارسال سفارش",
           [EXPENSE_CATEGORIES.OTHER_BUSINESS]: "سایر هزینه‌های کسب‌وکار",
         },
+        workshopCategories = [
+          "بسته‌بندی و پاکت",
+          "لیبل و چاپ",
+          "لوازم مصرفی",
+          "قطعات و تعمیرات",
+          "قبوض و انرژی",
+          "حمل و ارسال",
+          "تجهیزات کارگاه",
+          "خرید منزل",
+          "سایر",
+        ],
         categoryOf = (expense: R) =>
           expense.category ? normalizeExpenseCategory(expense.category) : EXPENSE_CATEGORIES.OTHER_BUSINESS,
         dayTotal = expenseSummary.day.businessExpenses + expenseSummary.day.inventoryPurchases,
@@ -2064,8 +2528,8 @@ export default function CoffeeApp() {
             </Card>
           </div>
           <Crud
-            title="ثبت هزینه‌های مشترک کسب‌وکار"
-            note="همه مبالغ این بخش بر حسب تومان‌اند و از سود مشترک کسب‌وکار کم می‌شوند. برداشت شخصی فقط در صفحه «برداشت شرکا» ثبت می‌شود."
+            title="ثبت خرید یا هزینه مشترک کارگاه"
+            note="مبلغ مستقیم به تومان ثبت می‌شود. دسته جزئی و توضیح را دقیق بنویسید تا سهم هر نوع خرید در گزارش مدیریتی مشخص باشد."
             editing={editing?.collection === "expenses"}
             cancel={resetForm}
             fields={
@@ -2088,6 +2552,23 @@ export default function CoffeeApp() {
                     ))}
                   </select>
                 </label>
+                <label>
+                  زیر‌دسته کارگاه
+                  <select
+                    value={form.workshopCategory || "بسته‌بندی و پاکت"}
+                    onChange={(event) => setForm({ ...form, workshopCategory: event.target.value })}
+                  >
+                    {workshopCategories.map((value) => <option key={value}>{value}</option>)}
+                  </select>
+                </label>
+                {inp("supplier", "فروشنده / تأمین‌کننده")}
+                <label className="full-field">توضیحات و جزئیات پیگیری
+                  <textarea
+                    value={form.note || ""}
+                    onChange={(event) => setForm({ ...form, note: event.target.value })}
+                    placeholder="مثلاً ۵۰۰ عدد پاکت کرافت برای بسته‌بندی سفارش تیرماه"
+                  />
+                </label>
               </>
             }
             save={() => {
@@ -2101,10 +2582,13 @@ export default function CoffeeApp() {
                 title,
                 amount,
                 category: selectedCategory,
+                workshopCategory: form.workshopCategory || "بسته‌بندی و پاکت",
+                supplier: String(form.supplier || "").trim(),
+                note: String(form.note || "").trim(),
                 owner,
               });
             }}
-            heads={["تاریخ", "شرح", "دسته‌بندی", "اثر حسابداری", "مبلغ", "عملیات"]}
+            heads={["تاریخ", "شرح", "زیر‌دسته / توضیح", "اثر حسابداری", "مبلغ", "عملیات"]}
             rows={data.expenses.filter((x: R) => {
               const category = categoryOf(x);
               return category !== EXPENSE_CATEGORIES.WITHDRAWAL_KAVEH && category !== EXPENSE_CATEGORIES.WITHDRAWAL_TOHID;
@@ -2114,7 +2598,7 @@ export default function CoffeeApp() {
               return [
                 toFaDate(x.date),
                 x.title,
-                categories[category] || "هزینه‌های کارگاه",
+                <><b>{x.workshopCategory || categories[category] || "هزینه‌های کارگاه"}</b>{x.note ? <small className="cell-note">{x.note}</small> : null}</>,
                 category !== EXPENSE_CATEGORIES.GREEN_BEAN_PURCHASE
                   ? "کاهش سود عملیاتی"
                   : "خرید موجودی؛ خارج از هزینه عملیاتی",
@@ -2133,73 +2617,20 @@ export default function CoffeeApp() {
             return category === EXPENSE_CATEGORIES.WITHDRAWAL_KAVEH || category === EXPENSE_CATEGORIES.WITHDRAWAL_TOHID;
           })
           .sort((a: R, b: R) => String(b.date || "").localeCompare(String(a.date || ""))),
-        investorPaymentRows = (data.partnerSettlements || [])
-          .filter((row: R) => row.paymentType === INVESTOR_PAYMENT_TYPE)
-          .sort((a: R, b: R) => String(b.paymentDate || "").localeCompare(String(a.paymentDate || ""))),
-        legacySettlementCount = (data.partnerSettlements || []).filter((row: R) => row.paymentType !== INVESTOR_PAYMENT_TYPE).length,
         selectedOwner = form.owner || "kaveh",
         selectedWithdrawalCategory = selectedOwner === "tohid"
           ? EXPENSE_CATEGORIES.WITHDRAWAL_TOHID
-          : EXPENSE_CATEGORIES.WITHDRAWAL_KAVEH,
-        resetSettlementForm = () => {
-          setSettlementEditingId(null);
-          setSettlementForm({ paymentDate: localIsoDate(), amount: "", note: "" });
-        },
-        saveSettlement = () => {
-          const amount = Number(settlementForm.amount || investorSettlement.remaining),
-            note = String(settlementForm.note || "").trim(),
-            paymentDate = settlementForm.paymentDate || localIsoDate(),
-            previous = settlementEditingId
-              ? (data.partnerSettlements || []).find((row: R) => String(row.id) === settlementEditingId)
-              : null;
-          if (!isIsoDate(paymentDate) || !(amount > 0) || !note)
-            return setMsg("تاریخ پرداخت، مبلغ مثبت و توضیح تسویه الزامی است");
-          const record = {
-            id: previous?.id || globalThis.crypto?.randomUUID?.() || `${Date.now()}-partner-settlement`,
-            paymentType: INVESTOR_PAYMENT_TYPE,
-            periodKey: previous?.periodKey || investorSettlement.periodKey,
-            periodLabel: previous?.periodLabel || investorSettlement.periodLabel,
-            dueDate: previous?.dueDate || investorSettlement.dueDate,
-            paymentDate,
-            amount,
-            fixedAmount: previous?.fixedAmount ?? investorSettlement.monthlyAmount,
-            principalSnapshot: previous?.principalSnapshot ?? investorSettlement.principal,
-            note,
-          };
-          setData((current: R) => ({
-            ...current,
-            partnerSettlements: settlementEditingId
-              ? (current.partnerSettlements || []).map((row: R) => String(row.id) === settlementEditingId ? record : row)
-              : [...(current.partnerSettlements || []), record],
-          }));
-          resetSettlementForm();
-          setMsg(settlementEditingId ? "پرداخت سرمایه‌گذار اصلاح شد" : "پرداخت سرمایه‌گذار ثبت شد");
-        };
+          : EXPENSE_CATEGORIES.WITHDRAWAL_KAVEH;
       return (
         <>
           <div className="expense-kpis">
             <KpiCard label="برداشت این ماه کاوه" value={moneyThousandLabel(expenseSummary.month.kavehDeductions)} />
             <KpiCard label="برداشت این ماه توحید" value={moneyThousandLabel(expenseSummary.month.tohidDeductions)} />
-            <KpiCard
-              label={`مانده پرداخت سرمایه‌گذار برای ${investorSettlement.periodLabel}`}
-              value={moneyThousandLabel(investorSettlement.remaining)}
-              tone={investorSettlement.remaining > 0 ? "warning" : "success"}
-            />
+            <KpiCard label="مانده سهم کاوه پس از برداشت" value={monthlyPartnerBalances.cogsComplete ? moneyThousandLabel(monthlyPartnerBalances.kavehBalance) : "قابل محاسبه نیست"} />
+            <KpiCard label="مانده سهم توحید پس از برداشت" value={monthlyPartnerBalances.cogsComplete ? moneyThousandLabel(monthlyPartnerBalances.tohidBalance) : "قابل محاسبه نیست"} />
           </div>
 
-          <div className={`partner-settlement-card ${investorSettlement.remaining > 0 ? "pending" : "settled"}`}>
-            <div>
-              <span className="section-kicker">تعهد ثابت ماهانه</span>
-              <h2>پرداخت {investorSettlement.investorName} برای {investorSettlement.periodLabel}</h2>
-              <p>
-                اصل سرمایه: <b>{moneyThousandLabel(investorSettlement.principal)}</b> · مبلغ ماهانه: <b>{moneyThousandLabel(investorSettlement.amountDue)}</b> · پرداخت‌شده: <b>{moneyThousandLabel(investorSettlement.amountPaid)}</b>
-              </p>
-              <small>این ۵۰ میلیون مستقل از درصد سود است و قبل از تقسیم مانده بین کاوه و توحید از سود ماه کم می‌شود. برداشت شخصی بعد از تقسیم از سهم همان شخص کم می‌شود.</small>
-            </div>
-            <strong>{investorSettlement.amountDue <= 0 ? "تعهد هنوز شروع نشده" : investorSettlement.remaining > 0 ? `${moneyThousandLabel(investorSettlement.remaining)} پرداخت‌نشده` : "پرداخت کامل"}</strong>
-          </div>
-
-          <div className="grid2 partner-ledger-grid">
+          <div className="partner-ledger-grid">
             <Card title="ثبت برداشت شخصی">
               <p className="hint">فقط پولی که کاوه یا توحید برای مصرف شخصی برمی‌دارد اینجا ثبت شود؛ این مبلغ از سهم همان شخص کم می‌شود.</p>
               <form className="standalone-form" onSubmit={(event) => {
@@ -2227,15 +2658,6 @@ export default function CoffeeApp() {
               </form>
             </Card>
 
-            <Card title="ثبت پرداخت ماهانه سرمایه‌گذار">
-              <p className="hint">مبلغ پیشنهادی برابر مانده ۵۰ میلیون همین ماه است. پرداخت ناقص هم قابل ثبت و پیگیری است.</p>
-              <form className="standalone-form" onSubmit={(event) => { event.preventDefault(); saveSettlement(); }}>
-                <JalaliDateInput label="تاریخ پرداخت" value={settlementForm.paymentDate || localIsoDate()} onChange={(value) => setSettlementForm({ ...settlementForm, paymentDate: value })} />
-                <MoneyInput label="مبلغ پرداخت" value={Number(settlementForm.amount === "" ? investorSettlement.remaining : settlementForm.amount) * 1_000_000} onValueChange={(value) => setSettlementForm({ ...settlementForm, amount: value == null ? "" : value / 1_000_000 })} unit="تومان" example="50.000.000" />
-                <label className="full-field">توضیح پرداخت<textarea required value={settlementForm.note || ""} onChange={(event) => setSettlementForm({ ...settlementForm, note: event.target.value })} placeholder={`مثلاً پرداخت ماهانه سرمایه‌گذار بابت ${investorSettlement.periodLabel}`} /></label>
-                <div className="form-actions"><button disabled={!settlementEditingId && investorSettlement.remaining <= 0}>{settlementEditingId ? "ثبت تغییرات" : "ثبت پرداخت"}</button>{settlementEditingId && <button type="button" className="secondary" onClick={resetSettlementForm}>انصراف</button>}</div>
-              </form>
-            </Card>
           </div>
 
           <div className="card table">
@@ -2247,76 +2669,34 @@ export default function CoffeeApp() {
               }) : <tr><td className="empty-row" colSpan={7}>هنوز برداشت شخصی ثبت نشده است.</td></tr>}
             </tbody></table></div>
           </div>
-
-          <div className="card table">
-            <div className="table-heading"><h2>سوابق پرداخت ماهانه سرمایه‌گذار</h2><p>این پرداخت‌ها فقط وضعیت تسویه را ثبت می‌کنند؛ تعهد ۵۰ میلیون از قبل در سود قابل تقسیم همان ماه کسر شده است.</p></div>
-            {legacySettlementCount > 0 && <div className="legacy-settlement-note">{f(legacySettlementCount)} رکورد از مدل درصدی قبلی بایگانی شده و در محاسبات جدید دخالت ندارد.</div>}
-            <div className="scroll"><table><thead><tr><th>ماه تعهد</th><th>تاریخ پرداخت</th><th>تعهد ماهانه</th><th>مبلغ پرداخت</th><th>توضیح</th><th>عملیات</th></tr></thead><tbody>
-              {investorPaymentRows.length ? investorPaymentRows.map((row: R) => <tr key={row.id}><td>{row.periodLabel || row.periodKey}</td><td>{toFaDate(row.paymentDate)}</td><td>{moneyThousandLabel(row.fixedAmount)}</td><td>{moneyThousandLabel(row.amount)}</td><td>{row.note}</td><td><div className="row-actions"><button type="button" className="link" onClick={() => { setSettlementEditingId(String(row.id)); setSettlementForm({ ...row }); window.scrollTo({ top: 0, behavior: "smooth" }); }}>ویرایش</button><button type="button" className="link danger" onClick={() => { if (removeRecord("partnerSettlements", row, "این پرداخت سرمایه‌گذار حذف شود؟ مانده پرداخت دوباره محاسبه می‌شود.") && settlementEditingId === String(row.id)) resetSettlementForm(); }}>حذف</button></div></td></tr>) : <tr><td className="empty-row" colSpan={6}>هنوز پرداختی برای سرمایه‌گذار ثبت نشده است.</td></tr>}
-            </tbody></table></div>
-          </div>
+          <div className="info-callout"><div><b>سرمایه‌گذار از برداشت شرکا جدا شد</b><p>تا وقتی واریز واقعی سرمایه ثبت نشده، هیچ تعهدی از سود کم نمی‌شود. قراردادها و پرداخت‌ها در صفحه مستقل سرمایه‌گذاران مدیریت می‌شوند.</p></div><button type="button" onClick={() => setPage("سرمایه‌گذاران")}>مدیریت سرمایه‌گذاران</button></div>
         </>
       );
     }
     if (page === "گزارش‌ها") {
-      const period = reportWindow(reportRange),
-        report = calculateFinancials(data, period);
-      return (
-        <>
-          <div className="analytics-head">
-            <div>
-              <h2>گزارش سود و زیان</h2>
-              <p>مبنای تاریخ، تقویم شمسی و شروع هفته شنبه است.</p>
-            </div>
-            <div className="filters">
-              <select
-                value={reportRange}
-                onChange={(e) => setReportRange(e.target.value)}
-              >
-                <option>همه</option>
-                <option>هفته جاری</option>
-                <option>ماه جاری</option>
-                <option>سال جاری</option>
-              </select>
-            </div>
-          </div>
-          {!report.cogsComplete && (
-            <div className="debt-reminder" role="alert">
-              <b>محاسبه سود این بازه متوقف شد</b>
-              <span>قیمت خرید واقعی دان‌های مصرف‌شده کامل نیست{report.cogsMissingBeans.length ? `: ${report.cogsMissingBeans.join("، ")}` : ""}. فروش و هزینه‌ها نمایش داده می‌شوند، اما سود و مانده شرکا تا تکمیل بهای دان قابل اعتماد نیست.</span>
-            </div>
-          )}
-          <div className="grid2">
-            <Card title={`P&L عملکردی — ${reportRange}`}>
-              <Rows
-                r={[
-                  ["فروش", report.revenue],
-                  ["COGS با اثر افت ۱۲٪", report.cogsComplete ? -report.cogs : "قابل محاسبه نیست"],
-                  ["سود ناخالص", report.cogsComplete ? report.grossProfit : "قابل محاسبه نیست"],
-                  ["هزینه", -report.expenses],
-                  ["سود خالص قبل از سرمایه‌گذار", report.cogsComplete ? report.operatingProfit : "قابل محاسبه نیست"],
-                  ["تعهد ثابت سرمایه‌گذار", -report.partnerBalances.investorObligation],
-                  ["سود قابل تقسیم", report.cogsComplete ? report.partnerBalances.ownersPool : "قابل محاسبه نیست"],
-                ]}
-              />
-            </Card>
-            <Card title={`سهم تعهدی و برداشت شرکا — ${reportRange}`}>
-              <Rows
-                r={[
-                  ["سود کسب‌وکار", report.cogsComplete ? report.partnerBalances.businessProfit : "قابل محاسبه نیست"],
-                  [`پرداخت ثابت سرمایه‌گذار (${f(report.partnerBalances.investorMonths)} ماه)`, -report.partnerBalances.investorObligation],
-                  [`سهم ایجادشده کاوه ${data.settings.split}٪`, report.cogsComplete ? report.partnerBalances.kavehEarned : "قابل محاسبه نیست"],
-                  ["برداشت/خرید شخصی کاوه", -report.partnerBalances.kavehDeductions],
-                  ["مانده کاوه", report.cogsComplete ? report.partnerBalances.kavehBalance : "قابل محاسبه نیست"],
-                  [`سهم ایجادشده توحید ${100 - data.settings.split}٪`, report.cogsComplete ? report.partnerBalances.tohidEarned : "قابل محاسبه نیست"],
-                  ["برداشت/خرید شخصی توحید", -report.partnerBalances.tohidDeductions],
-                  ["مانده توحید", report.cogsComplete ? report.partnerBalances.tohidBalance : "قابل محاسبه نیست"],
-                ]}
-              />
-            </Card>
-          </div>
-        </>
-      );
+      const openManagementTarget = ({ type, target, row }: ManagementReportAction) => {
+        resetForm();
+        if (target === "green-bean-purchase") return setPage("خرید دان سبز");
+        if (target === "account-balance") return setPage("گردش حساب‌ها");
+        if (target === "supplier-payable") return setPage("بدهی تأمین‌کنندگان");
+        if (target === "investor") return setPage("سرمایه‌گذاران");
+        if (target === "working-capital") return setPage("بستن ماه");
+        if (target === "expense") {
+          setPage("خریدها و هزینه‌های کارگاه");
+          if (type === "edit" && row) startEdit("expenses", row, row);
+          return;
+        }
+        if (target === "customer") {
+          const customer = data.customers.find((item: R) =>
+            String(item.id) === String(row?.customerId || "") || item.name === row?.customer,
+          );
+          if (customer) {
+            setSelectedCustomerId(String(customer.id));
+            setPage("پرونده مشتری");
+          } else setPage("مطالبات و بدهکاران");
+        }
+      };
+      return <ManagementReports data={data} onAction={openManagementTarget} />;
     }
     return Settings();
   }
@@ -2603,7 +2983,7 @@ export default function CoffeeApp() {
                 return setMsg(`فرمول قابل ذخیره نیست؛ موجودی رُست ${affectedBean} برای سوابق تولید قبلی کافی نیست.`);
             }
           }
-          setData((current: R) => ({
+          commitData((current: R) => ({
             ...current,
             products: previousProduct
               ? current.products.map((row: R) => String(row.id) === String(id) ? product : row)
@@ -2637,7 +3017,7 @@ export default function CoffeeApp() {
               ),
               initialPrice,
             ),
-          }));
+          }), { summary: previousProduct ? `محصول «${name}» و فرمول آن اصلاح شد` : `محصول «${name}» و فرمول آن ثبت شد` });
           setPcts([70, 20, 10, 0]);
           resetForm();
           setMsg("محصول و قیمت اولیه ذخیره شد");
@@ -2672,36 +3052,28 @@ export default function CoffeeApp() {
               if (!confirm("محصول حذف شود؟")) return;
               const productIndex = data.products.findIndex((p: R) => String(p.id) === String(x.id)),
                 deletedProduct = structuredClone(x),
-                deletedHistory = structuredClone((data.priceHistory || []).filter(
-                  (row: R) =>
-                    String(row.productId ?? "") === String(x.id) ||
-                    row.product === x.name,
-                ));
-              setData((current: R) => ({
+                trashId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-trash`;
+              commitData((current: R) => ({
                 ...current,
                 products: current.products.filter((p: R) => String(p.id) !== String(x.id)),
-                priceHistory: (current.priceHistory || []).filter(
-                  (row: R) =>
-                    String(row.productId ?? "") !== String(x.id) &&
-                    row.product !== x.name,
-                ),
-              }));
+                trash: [...(current.trash || []), {
+                  id: trashId,
+                  collection: "products",
+                  entityId: String(x.id),
+                  entityLabel: x.name,
+                  originalIndex: productIndex,
+                  snapshot: deletedProduct,
+                  deletedAt: new Date().toISOString(),
+                  deletedBy: session?.user?.email || "سیستم",
+                }],
+              }), { summary: `محصول «${x.name}» حذف و به سطل بازیابی منتقل شد` });
               offerUndo(`محصول «${x.name}» حذف شد`, () =>
-                setData((current: R) => {
-                  const products = [...current.products],
-                    priceHistory = [...(current.priceHistory || [])];
+                commitData((current: R) => {
+                  const products = [...current.products];
                   if (!products.some((p: R) => String(p.id) === String(deletedProduct.id)))
                     products.splice(Math.max(0, Math.min(productIndex, products.length)), 0, deletedProduct);
-                  for (const historyRow of deletedHistory) {
-                    const exists = priceHistory.some((item: R) =>
-                      historyRow.id != null
-                        ? String(item.id) === String(historyRow.id)
-                        : String(item.productId ?? item.product) === String(historyRow.productId ?? historyRow.product) && item.date === historyRow.date,
-                    );
-                    if (!exists) priceHistory.push(historyRow);
-                  }
-                  return { ...current, products, priceHistory };
-                }),
+                  return { ...current, products, trash: (current.trash || []).filter((row: R) => row.id !== trashId) };
+                }, { actionOverride: "restore", summary: `محصول «${x.name}» بازیابی شد` }),
               );
               setMsg("محصول حذف شد؛ تا ۳۰ ثانیه امکان بازگردانی دارید");
               }}
@@ -2887,10 +3259,10 @@ export default function CoffeeApp() {
           price,
           today,
         ).price;
-      setData({
-        ...data,
+      commitData((current: R) => ({
+        ...current,
         priceHistory,
-        products: data.products.map((product: R) =>
+        products: current.products.map((product: R) =>
           String(product.id) === productId
             ? {
                 ...product,
@@ -2899,7 +3271,7 @@ export default function CoffeeApp() {
               }
             : product,
         ),
-      });
+      }), { summary: existedToday ? `قیمت روز «${selectedProduct.name}» اصلاح شد` : `قیمت روز «${selectedProduct.name}» ثبت شد` });
       setForm((current: R) => ({
         ...current,
         priceProductId: productId,
@@ -3232,18 +3604,29 @@ export default function CoffeeApp() {
                                 remaining = (data.priceHistory || []).filter((item: R) => item !== row),
                                 nextPrice = product
                                   ? getEffectiveProductPrice(remaining, product, 0, localIsoDate()).price
-                                  : 0;
-                              setData({
-                                ...data,
+                                  : 0,
+                                trashId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-trash`;
+                              commitData((current: R) => ({
+                                ...current,
                                 priceHistory: remaining,
-                                products: data.products.map((item: R) =>
+                                products: current.products.map((item: R) =>
                                   product && String(item.id) === String(product.id)
                                     ? { ...item, price: nextPrice }
                                     : item,
                                 ),
-                              });
+                                trash: [...(current.trash || []), {
+                                  id: trashId,
+                                  collection: "priceHistory",
+                                  entityId: String(row.id || `${row.productId}-${row.date}`),
+                                  entityLabel: `قیمت ${row.product || "محصول"} در ${row.date}`,
+                                  originalIndex: (data.priceHistory || []).indexOf(row),
+                                  snapshot: deletedPrice,
+                                  deletedAt: new Date().toISOString(),
+                                  deletedBy: session?.user?.email || "سیستم",
+                                }],
+                              }), { summary: `سابقه قیمت «${row.product || "محصول"}» حذف شد` });
                               offerUndo("سابقه قیمت حذف شد", () =>
-                                setData((current: R) => {
+                                commitData((current: R) => {
                                   const exists = (current.priceHistory || []).some((item: R) =>
                                       deletedPrice.id != null
                                         ? String(item.id) === String(deletedPrice.id)
@@ -3261,13 +3644,14 @@ export default function CoffeeApp() {
                                   return {
                                     ...current,
                                     priceHistory,
+                                    trash: (current.trash || []).filter((item: R) => item.id !== trashId),
                                     products: current.products.map((item: R) =>
                                       currentProduct && String(item.id) === String(currentProduct.id)
                                         ? { ...item, price: restoredPrice }
                                         : item,
                                     ),
                                   };
-                                }),
+                                }, { actionOverride: "restore", summary: `سابقه قیمت «${row.product || "محصول"}» بازیابی شد` }),
                               );
                               setMsg("سابقه قیمت حذف شد؛ تا ۳۰ ثانیه امکان بازگردانی دارید");
                             }}
@@ -3554,6 +3938,15 @@ export default function CoffeeApp() {
                 ? `فروش ثبت نشد: ابتدا خرید واقعی همه دان‌های فرمول را ثبت کنید (${[...new Set(normalizedItems.flatMap((item: R) => item.cogsMissingBeans || []))].join("، ")})`
                 : "فروش ثبت نشد: تاریخ شمسی معتبر، مقدار مثبت و موجودی کافی لازم است",
             );
+          const previousSale = editingSale
+              ? data.sales.find((row: R) => String(row.id) === String(editingSale.id))
+              : null,
+            oldLock = previousSale ? closedPeriodForDate(previousSale.date) : null,
+            newLock = closedPeriodForDate(form.date);
+          if (oldLock || newLock) {
+            const lock = oldLock || newLock;
+            return setMsg(`ذخیره فاکتور روی ماه بسته‌شده ${lock.periodLabel || lock.periodKey} اثر می‌گذارد؛ ابتدا ماه را با ثبت دلیل باز کنید.`);
+          }
           const saleId =
               editingSale?.id ||
               globalThis.crypto?.randomUUID?.() ||
@@ -3594,7 +3987,7 @@ export default function CoffeeApp() {
                     category: EXPENSE_CATEGORIES.SHIPPING,
                   }
                 : null;
-          setData((current: R) => {
+          commitData((current: R) => {
             const sales = editingSale
                 ? current.sales.map((row: R) => String(row.id) === String(saleId) ? sale : row)
                 : [...current.sales, sale],
@@ -3606,7 +3999,7 @@ export default function CoffeeApp() {
                 ? [...expensesWithoutShipping, { ...shippingExpense, id: existingShipping?.id || shippingExpense.id }]
                 : expensesWithoutShipping;
             return { ...current, sales, expenses };
-          });
+          }, { summary: editingSale ? `فاکتور ${getInvoiceNumber(sale)} اصلاح شد` : `فاکتور ${getInvoiceNumber(sale)} ثبت شد` });
           resetForm();
           setMsg("فروش و فاکتور ذخیره شد");
         }}
@@ -3627,30 +4020,11 @@ export default function CoffeeApp() {
               type="button"
               className="link danger"
               onClick={() => {
-                if (!confirm("این فاکتور حذف شود؟ موجودی، مطالبات و سود تغییر می‌کند. اگر دریافت مرتبط ثبت شده باشد به اعتبار مشتری تبدیل خواهد شد.")) return;
-                const saleIndex = data.sales.findIndex((sale: R) => String(sale.id) === String(x.id)),
-                  deletedSale = structuredClone(x),
-                  deletedExpenses = structuredClone(data.expenses.filter(
-                    (expense: R) => String(expense.saleId) === String(x.id),
-                  ));
-                setData((current: R) => ({
-                  ...current,
-                  sales: current.sales.filter((sale: R) => String(sale.id) !== String(x.id)),
-                  expenses: current.expenses.filter((expense: R) => String(expense.saleId) !== String(x.id)),
-                }));
-                resetForm();
-                offerUndo("فاکتور حذف شد", () =>
-                  setData((current: R) => {
-                    const sales = [...current.sales], expenses = [...current.expenses];
-                    if (!sales.some((sale: R) => String(sale.id) === String(deletedSale.id)))
-                      sales.splice(Math.max(0, Math.min(saleIndex, sales.length)), 0, deletedSale);
-                    for (const expense of deletedExpenses)
-                      if (!expenses.some((item: R) => String(item.id) === String(expense.id)))
-                        expenses.push(expense);
-                    return { ...current, sales, expenses };
-                  }),
+                removeRecord(
+                  "sales",
+                  x,
+                  "این فاکتور حذف شود؟ موجودی، مطالبات و سود تغییر می‌کند. دریافت مرتبط به اعتبار مشتری تبدیل می‌شود؛ هزینه ارسالِ ثبت‌شده را در صورت نیاز جداگانه اصلاح کنید.",
                 );
-                setMsg("فاکتور حذف شد؛ تا ۳۰ ثانیه امکان بازگردانی دارید");
               }}
             >حذف</button>
           </div>,
@@ -3664,16 +4038,16 @@ export default function CoffeeApp() {
   function Settings() {
     const paymentAccounts = getPaymentAccounts(data.settings),
       setPaymentAccounts = (accounts: R[]) =>
-        setData((current: R) => ({
+        commitData((current: R) => ({
           ...current,
           settings: withPaymentAccounts(current.settings, accounts),
-        })),
+        }), { summary: "اطلاعات حساب‌های بانکی اصلاح شد" }),
       updatePaymentAccount = (index: number, key: string, value: any) =>
         setPaymentAccounts(paymentAccounts.map((account: R, accountIndex: number) =>
           accountIndex === index ? { ...account, [key]: value } : account,
         )),
       set = (k: string, v: any) =>
-        setData({ ...data, settings: { ...data.settings, [k]: v } }),
+        commitData((current: R) => ({ ...current, settings: { ...current.settings, [k]: v } })),
       keys: any = [
         ["businessFa", "نام فارسی"],
         ["businessEn", "نام انگلیسی"],
@@ -3681,7 +4055,6 @@ export default function CoffeeApp() {
         ["phone1", "تلفن ۱"],
         ["phone2", "تلفن ۲"],
         ["thanks", "متن تشکر"],
-        ["investorName", "نام سرمایه‌گذار"],
       ],
       numbers: any = [
         ["split", "سهم کاوه از سود قابل تقسیم (%)"],
@@ -3717,7 +4090,17 @@ export default function CoffeeApp() {
             if (!confirm("بازیابی، داده فعلی فضای مشترک را جایگزین می‌کند. ابتدا یک بکاپ خودکار دانلود شود و سپس ادامه دهیم؟"))
               return setMsg("بازیابی لغو شد؛ داده فعلی تغییری نکرد");
             downloadBackup(data, "pre-restore");
-            setData(migrate(x));
+            commitData((current: R) => {
+              const restored = migrate(x),
+                logs = [...(current.auditLog || []), ...(restored.auditLog || [])],
+                auditLog = [...new Map(logs.map((row: R) => [String(row.id), row])).values()];
+              return { ...restored, auditLog };
+            }, {
+              source: "backup_restore",
+              summary: "بکاپ JSON پس از تهیه نسخه قبل از بازیابی، روی فضای کاری اعمال شد",
+              preserveIncomingAudit: true,
+              bulkSummaryOnly: true,
+            });
             setMsg("بکاپ با موفقیت بازیابی شد");
           } catch {
             setMsg("فایل JSON معتبر نیست؛ داده فعلی تغییری نکرد");
@@ -3762,18 +4145,12 @@ export default function CoffeeApp() {
               return (
                 <div className="payment-settings-card" key={account.id || index}>
                   <div className="payment-settings-title"><b>حساب {f(index + 1)}</b><button type="button" className="link danger" onClick={() => {
-                    const deletedAccount = structuredClone(account);
-                    setPaymentAccounts(paymentAccounts.filter((_: R, accountIndex: number) => accountIndex !== index));
-                    offerUndo("حساب بانکی حذف شد", () =>
-                      setData((current: R) => {
-                        const accounts = getPaymentAccounts(current.settings);
-                        if (accounts.some((item: R) => String(item.id) === String(deletedAccount.id)))
-                          return current;
-                        accounts.splice(Math.max(0, Math.min(index, accounts.length)), 0, deletedAccount);
-                        return { ...current, settings: withPaymentAccounts(current.settings, accounts) };
-                      }),
-                    );
-                    setMsg("حساب بانکی حذف شد؛ تا ۳۰ ثانیه امکان بازگردانی دارید");
+                    try {
+                      deleteFinancialRecord("paymentAccounts", account);
+                      setMsg("حساب بانکی حذف و به سطل بازیابی منتقل شد؛ تا ۳۰ ثانیه امکان بازگردانی دارید");
+                    } catch (error: any) {
+                      setMsg(error?.message || "حذف حساب بانکی ممکن نشد");
+                    }
                   }}>حذف حساب</button></div>
                   <label>بانک<input value={account.bank || ""} onChange={(event) => updatePaymentAccount(index, "bank", event.target.value)} /></label>
                   <label>صاحب حساب<input value={account.accountHolder || ""} onChange={(event) => updatePaymentAccount(index, "accountHolder", event.target.value)} /></label>
@@ -3807,25 +4184,7 @@ export default function CoffeeApp() {
               />
             </label>
           ))}
-          <MoneyInput
-            label="اصل سرمایه دریافتی"
-            value={Number(data.settings.investorPrincipal || 0) * 1_000_000}
-            onValueChange={(value) => set("investorPrincipal", value == null ? 0 : value / 1_000_000)}
-            unit="تومان"
-            example="1.000.000.000"
-          />
-          <MoneyInput
-            label="پرداخت ثابت ماهانه سرمایه‌گذار"
-            value={Number(data.settings.investorMonthlyPayment || 0) * 1_000_000}
-            onValueChange={(value) => set("investorMonthlyPayment", value == null ? 0 : value / 1_000_000)}
-            unit="تومان"
-            example="50.000.000"
-          />
-          <JalaliDateInput
-            label="تاریخ شروع تعهد ماهانه سرمایه‌گذار"
-            value={data.settings.investorStartDate || ""}
-            onChange={(value) => set("investorStartDate", value)}
-          />
+          <div className="info-callout"><div><b>قراردادهای سرمایه‌گذاری</b><p>مبلغ وعده‌داده‌شده، واریز واقعی و مدل ثابت یا درصدی در صفحه مستقل سرمایه‌گذاران ثبت می‌شود.</p></div><button type="button" onClick={() => setPage("سرمایه‌گذاران")}>باز کردن سرمایه‌گذاران</button></div>
         </div>
         <div className="backup">
           <button
@@ -3854,16 +4213,81 @@ export default function CoffeeApp() {
                 return setMsg("پاک‌سازی لغو شد؛ عبارت تأیید درست وارد نشد");
               const deletedSnapshot = structuredClone(data);
               downloadBackup(data, "pre-clear");
-              setData({ ...structuredClone(defaults), settings: data.settings });
+              commitData((current: R) => ({
+                ...structuredClone(defaults),
+                settings: current.settings,
+                auditLog: current.auditLog || [],
+              }), {
+                source: "manual_clear",
+                summary: "همه داده‌های عملیاتی پس از دانلود بکاپ پاک شدند",
+                preserveIncomingAudit: true,
+                bulkSummaryOnly: true,
+              });
               resetForm();
-              offerUndo("همه داده‌های عملیاتی پاک شد", () => setData(deletedSnapshot));
+              offerUndo("همه داده‌های عملیاتی پاک شد", () => commitData((current: R) => ({
+                ...deletedSnapshot,
+                auditLog: current.auditLog || [],
+              }), {
+                source: "undo",
+                actionOverride: "restore",
+                summary: "پاک‌سازی کامل داده‌های عملیاتی بازگردانی شد",
+                preserveIncomingAudit: true,
+                bulkSummaryOnly: true,
+              }));
               setMsg("داده‌های عملیاتی پاک شد؛ بکاپ دانلود شده و تا ۳۰ ثانیه امکان بازگردانی دارید");
             }}
           >
             پاک‌کردن داده‌های عملیاتی
           </button>
         </div>
-        {window.baharDesktop&&<div className="desktop-tools"><h2>SQLite دسکتاپ</h2><p>{desktopStatus} · نسخه {desktopRevision}</p><small>{desktopInfo?.dbPath}</small><div className="backup"><button onClick={async()=>{try{const b=await window.baharDesktop!.backupNow();setMsg(`بکاپ ساخته شد: ${b.path}`)}catch{setMsg("خطا در بکاپ SQLite")}}}>بکاپ اکنون</button><button onClick={async()=>{try{const h=await window.baharDesktop!.health();setMsg(h.quickCheck?.[0]?.quick_check==="ok"?"سلامت SQLite تأیید شد":"SQLite نیاز به بررسی دارد")}catch{setMsg("خطا در بررسی سلامت")}}}>بررسی سلامت</button><button onClick={async()=>{if(restoreInProgressRef.current)return;restoreInProgressRef.current=true;try{await desktopSaveQueueRef.current.catch(()=>{});const list=await window.baharDesktop!.listBackups(),last=list[0];if(!last)return setMsg("بکاپی موجود نیست");if(confirm(`بازیابی ${last.path}؟`)){const r=await window.baharDesktop!.restoreBackup(last.path),restored=migrate(r.state);latestDataRef.current=restored;setData(restored);setDesktopRevision(r.revision);desktopRevisionRef.current=r.revision;setMsg("بکاپ SQLite بازیابی شد")}}catch{setMsg("بازیابی SQLite ناموفق بود")}finally{restoreInProgressRef.current=false}}}>بازیابی آخرین بکاپ</button></div></div>}
+        {window.baharDesktop && <div className="desktop-tools">
+          <h2>SQLite دسکتاپ</h2>
+          <p>{desktopStatus} · نسخه {desktopRevision}</p>
+          <small>{desktopInfo?.dbPath}</small>
+          <div className="backup">
+            <button onClick={async () => {
+              try {
+                const backup = await window.baharDesktop!.backupNow();
+                setMsg(`بکاپ ساخته شد: ${backup.path}`);
+              } catch { setMsg("خطا در بکاپ SQLite"); }
+            }}>بکاپ اکنون</button>
+            <button onClick={async () => {
+              try {
+                const health = await window.baharDesktop!.health();
+                setMsg(health.quickCheck?.[0]?.quick_check === "ok" ? "سلامت SQLite تأیید شد" : "SQLite نیاز به بررسی دارد");
+              } catch { setMsg("خطا در بررسی سلامت"); }
+            }}>بررسی سلامت</button>
+            <button onClick={async () => {
+              if (restoreInProgressRef.current) return;
+              restoreInProgressRef.current = true;
+              try {
+                await desktopSaveQueueRef.current.catch(() => {});
+                const list = await window.baharDesktop!.listBackups(), last = list[0];
+                if (!last) return setMsg("بکاپی موجود نیست");
+                if (!confirm(`بازیابی ${last.path}؟ ابتدا از وضعیت فعلی هم یک بکاپ تازه ساخته می‌شود.`)) return;
+                await window.baharDesktop!.backupNow();
+                const result = await window.baharDesktop!.restoreBackup(last.path),
+                  restored = migrate(result.state);
+                commitData((current: R) => {
+                  const logs = [...(current.auditLog || []), ...(restored.auditLog || [])],
+                    auditLog = [...new Map(logs.map((row: R) => [String(row.id), row])).values()],
+                    next = { ...restored, auditLog };
+                  latestDataRef.current = next;
+                  return next;
+                }, {
+                  source: "desktop_restore",
+                  summary: "آخرین بکاپ SQLite پس از تهیه بکاپ تازه بازیابی شد",
+                  preserveIncomingAudit: true,
+                  bulkSummaryOnly: true,
+                });
+                setDesktopRevision(result.revision);
+                desktopRevisionRef.current = result.revision;
+                setMsg("بکاپ SQLite بازیابی شد");
+              } catch { setMsg("بازیابی SQLite ناموفق بود"); }
+              finally { restoreInProgressRef.current = false; }
+            }}>بازیابی آخرین بکاپ</button>
+          </div>
+        </div>}
         <p className="hint">
           داده‌ها در فضای مشترک امن دو حساب مجاز همگام می‌شوند؛ نسخه دسکتاپ علاوه بر آن یک آینه SQLite محلی دارد. فایل JSON شامل اطلاعات مالی است و باید محرمانه نگهداری شود.
         </p>
@@ -4047,18 +4471,6 @@ function S({ t, v, unit = "kg", money = false }: R) {
       <strong>
         {money ? moneyThousandLabel(v) : typeof v === "number" ? `${f(v)} ${unit}` : v}
       </strong>
-    </div>
-  );
-}
-function Rows({ r }: R) {
-  return (
-    <div className="rows">
-      {r.map((x: any[]) => (
-        <div key={x[0]}>
-          <span>{x[0]}</span>
-          <b>{typeof x[1] === "number" ? moneyThousandLabel(x[1]) : x[1]}</b>
-        </div>
-      ))}
     </div>
   );
 }

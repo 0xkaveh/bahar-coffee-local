@@ -42,6 +42,7 @@ export function isValidIranianIban(value) {
 }
 
 const normalizeAccount = (account, index) => ({
+  ...(account || {}),
   id: String(account?.id || `payment-account-${index + 1}`),
   bank: String(account?.bank || "").trim(),
   card: normalizeCardNumber(account?.card),

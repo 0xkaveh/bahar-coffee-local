@@ -1,4 +1,8 @@
 import { toGregorian, toJalaali } from "jalaali-js";
+import {
+  calculateInvestorPortfolio,
+  jalaaliPeriodKey,
+} from "./management-reporting.mjs";
 
 const n = (value) => {
   const number = Number(value);
@@ -497,75 +501,134 @@ export function currentJalaaliMonthBounds(asOf) {
   };
 }
 
-/** Lists fixed investor obligations whose due dates fall inside a report period. */
-export function calculateInvestorObligation(data, { from, to } = {}) {
-  const monthlyAmount = Math.max(n(data?.settings?.investorMonthlyPayment), 0),
-    startDate = validDate(data?.settings?.investorStartDate)
-      ? data.settings.investorStartDate
+const investorPortfolioData = (data) => {
+  const investorPayments = Array.isArray(data?.investorPayments)
+      ? data.investorPayments
       : null,
-    effectiveTo = validDate(to) ? to : new Date().toISOString().slice(0, 10);
-  if (!monthlyAmount || !startDate || effectiveTo < startDate)
-    return { monthlyAmount, startDate, amount: 0, months: 0, obligations: [] };
+    hasCanonicalPayments = investorPayments?.length > 0;
+  if (hasCanonicalPayments || !Array.isArray(data?.partnerSettlements))
+    return data || {};
 
-  const [startYear, startMonth, startDay] = startDate.split("-").map(Number),
-    [endYear, endMonth, endDay] = effectiveTo.split("-").map(Number),
-    startJ = toJalaali(startYear, startMonth, startDay),
-    endJ = toJalaali(endYear, endMonth, endDay),
-    obligations = [];
-  let year = startJ.jy,
-    month = startJ.jm;
-  while (year < endJ.jy || (year === endJ.jy && month <= endJ.jm)) {
-    const gregorian = toGregorian(year, month, 1),
-      monthStart = `${gregorian.gy}-${String(gregorian.gm).padStart(2, "0")}-${String(gregorian.gd).padStart(2, "0")}`,
-      dueDate = year === startJ.jy && month === startJ.jm ? startDate : monthStart;
-    if (inRange(dueDate, from, effectiveTo))
-      obligations.push({
-        periodKey: `${year}-${String(month).padStart(2, "0")}`,
-        periodLabel: `${jalaaliMonthNames[month - 1]} ${year}`,
-        dueDate,
-        amount: monthlyAmount,
-      });
-    month += 1;
-    if (month > 12) {
-      month = 1;
-      year += 1;
-    }
-  }
+  // A schema-v3 state always has an `investorPayments` array. When it is still
+  // empty, keep old `partnerSettlements` readable instead of hiding them merely
+  // because the new optional collection exists.
+  const compatible = { ...(data || {}) };
+  delete compatible.investorPayments;
+  return compatible;
+};
+
+const investorPeriodLabel = (periodKey) => {
+  const [year, month] = String(periodKey || "").split("-").map(Number);
+  return year && month >= 1 && month <= 12
+    ? `${jalaaliMonthNames[month - 1]} ${year}`
+    : String(periodKey || "");
+};
+
+/**
+ * Lists funded investor obligations whose due dates fall inside a report
+ * period. The legacy return shape is retained, while fixed/percentage terms
+ * and any number of investors are delegated to the canonical portfolio engine.
+ */
+export function calculateInvestorObligation(data, { from, to } = {}) {
+  const effectiveTo = validDate(to) ? to : new Date().toISOString().slice(0, 10),
+    portfolio = calculateInvestorPortfolio(investorPortfolioData(data), {
+      from,
+      to: effectiveTo,
+    }),
+    obligations = portfolio.investors
+      .flatMap((investor) =>
+        investor.periodObligations.map((obligation) => ({
+          ...obligation,
+          investorId: investor.id,
+          investorName: investor.name,
+          periodLabel: investorPeriodLabel(obligation.periodKey),
+        })),
+      )
+      .sort((left, right) =>
+        String(left.dueDate || "").localeCompare(String(right.dueDate || "")) ||
+        String(left.investorId || "").localeCompare(String(right.investorId || ""), "en", {
+          numeric: true,
+        }),
+      ),
+    currentPeriodKey = jalaaliPeriodKey(effectiveTo),
+    monthlyAmount = portfolio.investors.reduce(
+      (sum, investor) =>
+        sum + investor.obligations
+          .filter((obligation) => obligation.periodKey === currentPeriodKey)
+          .reduce((periodSum, obligation) => periodSum + obligation.amount, 0),
+      0,
+    ),
+    startDate = portfolio.investors
+      .flatMap((investor) => investor.obligations.map((obligation) => obligation.dueDate))
+      .filter(validDate)
+      .sort()[0] || null,
+    months = new Set(obligations.map((obligation) => obligation.periodKey)).size;
+
   return {
     monthlyAmount,
     startDate,
-    amount: obligations.length * monthlyAmount,
-    months: obligations.length,
+    amount: portfolio.totals.periodAmountDue,
+    amountPaid: portfolio.totals.periodAmountPaid,
+    remaining: portfolio.totals.periodOutstanding,
+    months,
     obligations,
+    investors: portfolio.investors,
+    portfolio,
   };
 }
 
-/** Computes this Solar-Hijri month's fixed investor obligation and its payments. */
+/** Computes this Solar-Hijri month's funded investor obligations and payments. */
 export function calculateInvestorSettlement(data, { asOf } = {}) {
   const bounds = currentJalaaliMonthBounds(asOf),
-    obligation = calculateInvestorObligation(data, { from: bounds.from, to: bounds.asOf }),
-    amountDue = obligation.obligations.find((row) => row.periodKey === bounds.periodKey)?.amount || 0,
-    payments = (data?.partnerSettlements || [])
-      .filter((row) => row.paymentType === INVESTOR_PAYMENT_TYPE)
-      .filter((row) => row.periodKey === bounds.periodKey)
-      .filter((row) => !validDate(row.paymentDate) || row.paymentDate <= bounds.asOf),
-    amountPaid = payments.reduce((sum, row) => sum + Math.max(amountMillion(row), 0), 0),
-    remaining = Math.max(amountDue - amountPaid, 0);
+    obligation = calculateInvestorObligation(data, {
+      from: bounds.from,
+      to: bounds.asOf,
+    }),
+    portfolio = obligation.portfolio,
+    periodObligations = obligation.obligations.filter(
+      (row) => row.periodKey === bounds.periodKey,
+    ),
+    allocatedPaymentIds = new Set(
+      periodObligations.flatMap((row) =>
+        row.allocations.map((allocation) => String(allocation.paymentId)),
+      ),
+    ),
+    normalizedPayments = portfolio.payments.filter(
+      (row) =>
+        row.periodKey === bounds.periodKey || allocatedPaymentIds.has(String(row.id)),
+    ),
+    payments = normalizedPayments.map((row) => row.raw || row),
+    amountDue = portfolio.totals.periodAmountDue,
+    amountPaid = portfolio.totals.periodAmountPaid,
+    remaining = portfolio.totals.periodOutstanding,
+    overpaid = normalizedPayments.reduce(
+      (sum, row) => sum + Math.max(row.unallocated, 0),
+      0,
+    ),
+    investorName = portfolio.investors.length === 1
+      ? portfolio.investors[0].name
+      : portfolio.investors.length > 1
+        ? `${portfolio.investors.length} سرمایه‌گذار`
+        : "سرمایه‌گذار";
   return {
     ...bounds,
     monthlyAmount: obligation.monthlyAmount,
-    principal: Math.max(n(data?.settings?.investorPrincipal), 0),
-    investorName: String(data?.settings?.investorName || "سرمایه‌گذار").trim() || "سرمایه‌گذار",
+    principal: portfolio.totals.receivedAmount,
+    committedPrincipal: portfolio.totals.committedAmount,
+    investorName,
     amountDue,
     amountPaid,
     remaining,
-    overpaid: Math.max(amountPaid - amountDue, 0),
+    overpaid,
     payments,
+    obligations: periodObligations,
+    investors: portfolio.investors,
+    portfolio,
     status: amountDue <= 1e-9 ? "not_due" : remaining <= 1e-9 ? "paid" : amountPaid > 0 ? "partial" : "pending",
   };
 }
 
-/** @deprecated Kept for data/API compatibility; uses the fixed investor model. */
+/** @deprecated Kept for data/API compatibility; uses the portfolio model. */
 export const calculatePartnerSettlement = calculateInvestorSettlement;
 
 const periodBounds = (asOf) => {

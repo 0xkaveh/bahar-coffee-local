@@ -219,7 +219,7 @@ test("calculates Solar-Hijri month boundaries", () => {
 
 });
 
-test("deducts the fixed investor payment before owner split and tracks this month's payment", () => {
+test("deducts a funded fixed investor payment before owner split and tracks this month's payment", () => {
   const data = {
     sales: [{ id: 1, date: "2026-07-01", total: 200, cogsTotal: 80 }],
     expenses: [
@@ -228,17 +228,15 @@ test("deducts the fixed investor payment before owner split and tracks this mont
       { date: "2026-07-04", amount: 5, category: "withdrawal_tohid" },
     ],
     purchases: [],
-    partnerSettlements: [
-      { id: "fixed", paymentType: "investor_monthly_fixed", periodKey: "1405-04", paymentDate: "2026-07-05", amount: 20 },
-      { id: "legacy", periodKey: "1405-04", paymentDate: "2026-07-05", amount: 50, rate: 5 },
+    investors: [{
+      id: "investor", name: "Investor", status: "received",
+      receivedDate: "2026-06-22", receivedAmount: 1000,
+      returnType: "fixed", monthlyFixedAmount: 50,
+    }],
+    investorPayments: [
+      { id: "fixed", investorId: "investor", periodKey: "1405-04", date: "2026-07-05", amount: 20 },
     ],
-    settings: {
-      investorName: "Investor",
-      investorPrincipal: 1000,
-      investorMonthlyPayment: 50,
-      investorStartDate: "2026-06-22",
-      split: 50,
-    },
+    settings: { split: 50 },
   };
   const balances = calculatePartnerBalances(data, { from: "2026-06-22", to: "2026-07-13" }),
     settlement = calculateInvestorSettlement(data, { asOf: "2026-07-13" }),
@@ -256,4 +254,102 @@ test("deducts the fixed investor payment before owner split and tracks this mont
   close(settlement.amountPaid, 20);
   close(settlement.remaining, 30);
   assert.equal(settlement.status, "partial");
+});
+
+test("a promised or pending investment creates no obligation before actual funding", () => {
+  const data = {
+    sales: [{ id: "sale", date: "2026-07-01", total: 100, cogsTotal: 40 }],
+    expenses: [], purchases: [],
+    investors: [{
+      id: "promise", name: "Promise", status: "pending",
+      expectedAmount: 1000, receivedAmount: 0,
+      returnType: "fixed", monthlyFixedAmount: 50,
+    }],
+    settings: { split: 50 },
+  };
+  const obligation = calculateInvestorObligation(data, {
+      from: "2026-06-22", to: "2026-07-13",
+    }),
+    settlement = calculateInvestorSettlement(data, { asOf: "2026-07-13" }),
+    balances = calculatePartnerBalances(data, {
+      from: "2026-06-22", to: "2026-07-13",
+    });
+
+  close(obligation.amount, 0);
+  close(obligation.monthlyAmount, 0);
+  close(settlement.amountDue, 0);
+  assert.equal(settlement.status, "not_due");
+  close(balances.investorObligation, 0);
+  close(balances.ownersPool, 60);
+});
+
+test("aggregates funded fixed and percentage investors while excluding pending cases", () => {
+  const data = {
+    sales: [{ id: "sale", date: "2026-07-01", total: 200, cogsTotal: 80 }],
+    expenses: [{ date: "2026-07-02", amount: 20, category: "workshop" }],
+    purchases: [],
+    investors: [
+      {
+        id: "percent", name: "Percent", status: "received",
+        receivedDate: "2026-06-22", receivedAmount: 1000,
+        returnType: "percent", monthlyRatePercent: 5,
+      },
+      {
+        id: "fixed", name: "Fixed", status: "received",
+        receivedDate: "2026-06-22", receivedAmount: 200,
+        returnType: "fixed", monthlyFixedAmount: 12,
+      },
+      {
+        id: "pending", name: "Pending", status: "pending",
+        expectedAmount: 500, returnType: "fixed", monthlyFixedAmount: 99,
+      },
+    ],
+    investorPayments: [
+      { id: "p1", investorId: "percent", periodKey: "1405-04", date: "2026-07-05", amount: 30 },
+      { id: "p2", investorId: "fixed", periodKey: "1405-04", date: "2026-07-05", amount: 12 },
+    ],
+    settings: { split: 50 },
+  };
+  const obligation = calculateInvestorObligation(data, {
+      from: "2026-06-22", to: "2026-07-13",
+    }),
+    settlement = calculateInvestorSettlement(data, { asOf: "2026-07-13" }),
+    balances = calculatePartnerBalances(data, {
+      from: "2026-06-22", to: "2026-07-13",
+    });
+
+  close(obligation.amount, 62);
+  close(obligation.monthlyAmount, 62);
+  assert.equal(obligation.months, 1);
+  assert.equal(obligation.obligations.length, 2);
+  close(settlement.amountDue, 62);
+  close(settlement.amountPaid, 42);
+  close(settlement.remaining, 20);
+  assert.equal(settlement.investorName, "3 سرمایه‌گذار");
+  close(balances.investorObligation, 62);
+  close(balances.ownersPool, 38);
+  close(balances.kavehEarned, 19);
+  close(balances.tohidEarned, 19);
+});
+
+test("keeps explicit funded legacy settings and legacy settlement rows readable", () => {
+  const data = {
+    settings: {
+      investorName: "Legacy", investorPrincipal: 1000,
+      investorMonthlyPayment: 50, investorStartDate: "2026-06-22",
+      investorStatus: "received", investorReceivedAmount: 1000,
+    },
+    investorPayments: [],
+    partnerSettlements: [{
+      id: "legacy-payment", paymentType: "investor_monthly_fixed",
+      periodKey: "1405-04", paymentDate: "2026-07-05", amount: 20,
+    }],
+  };
+  const settlement = calculateInvestorSettlement(data, { asOf: "2026-07-13" });
+
+  close(settlement.principal, 1000);
+  close(settlement.amountDue, 50);
+  close(settlement.amountPaid, 20);
+  close(settlement.remaining, 30);
+  assert.equal(settlement.payments.length, 1);
 });

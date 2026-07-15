@@ -121,7 +121,11 @@ test("reconciles the agreed Bahar Coffee scenario", () => {
     ],
     checks: [{ id: 1, receivedDate: "2026-07-03", customer: "A", amount: 30, status: "نزد ما" }],
     expenses: [{ id: 1, date: "2026-07-03", amount: 32 }],
-    settings: { investorMonthlyPayment: 50, investorStartDate: "2026-07-01", split: 50 },
+    investors: [{
+      id: "investor", status: "received", receivedDate: "2026-07-01",
+      receivedAmount: 1000, returnType: "fixed", monthlyFixedAmount: 50,
+    }],
+    settings: { split: 50 },
   };
   const result = calculateFinancials(data);
   assert.deepEqual(result.settledSaleIds, [1, 2]);
@@ -129,6 +133,25 @@ test("reconciles the agreed Bahar Coffee scenario", () => {
   close(result.clearedCash, 150); close(result.receivables, 60); close(result.pendingChecks, 30);
   close(result.distributableBeforeInvestor, 28); close(result.investorObligation, 50);
   close(result.distributable, 0); close(result.ownerShare, 0); close(result.brotherShare, 0);
+});
+
+test("does not reduce distributable profit for an investor who has not funded yet", () => {
+  const result = calculateFinancials({
+    products: [], purchases: [], checks: [], expenses: [],
+    sales: [{ id: "sale", date: "2026-07-01", customer: "A", total: 100, cogsTotal: 40 }],
+    receipts: [{ id: "receipt", date: "2026-07-02", customer: "A", amount: 100, method: "بانک" }],
+    investors: [{
+      id: "pending", status: "pending", expectedAmount: 1000,
+      receivedAmount: 0, returnType: "fixed", monthlyFixedAmount: 50,
+    }],
+    settings: { split: 50 },
+  }, { from: "2026-06-22", to: "2026-07-14" });
+
+  close(result.investorObligation, 0);
+  close(result.distributableBeforeInvestor, 60);
+  close(result.distributable, 60);
+  close(result.ownerShare, 30);
+  close(result.brotherShare, 30);
 });
 
 test("does not double count a check receipt and its cleared check", () => {
@@ -283,7 +306,11 @@ test("a 78 million sale cannot create fake distributable profit after bean cost 
     purchases: [{ bean: "A", date: "2026-07-01", kg: 100, total: 100 }],
     sales: [{ id: "s78", date: "2026-07-02", customer: "A", product: "Mix", kg: 55.714285714285715, total: 78 }],
     receipts: [], checks: [], expenses: [],
-    settings: { investorMonthlyPayment: 50, investorStartDate: "2026-06-22", split: 50 },
+    investors: [{
+      id: "investor", status: "received", receivedDate: "2026-06-22",
+      receivedAmount: 1000, returnType: "fixed", monthlyFixedAmount: 50,
+    }],
+    settings: { split: 50 },
   };
   data.sales = snapshotLegacySales(data);
   const result = calculateFinancials(data, { from: "2026-06-22", to: "2026-07-14" });
@@ -456,7 +483,7 @@ test("normalizes schema-v1 state into optional price collections without invalid
     purchases: [], roasts: [], products: [], mixes: [], customers: [],
     sales: [], receipts: [], checks: [], expenses: [], settings: {},
   };
-  assert.equal(CURRENT_SCHEMA_VERSION, 2);
+  assert.equal(CURRENT_SCHEMA_VERSION, 3);
   assert.equal(isValidState(legacy), true);
   const normalized = normalizeStateCollections(legacy);
   assert.deepEqual(normalized.priceHistory, []);
@@ -465,7 +492,7 @@ test("normalizes schema-v1 state into optional price collections without invalid
   assert.equal(isValidState({ ...legacy, priceHistory: {} }), false);
 });
 
-test("loads and restores a schema-v1 SQLite backup, then saves it as schema v2", async () => {
+test("loads and restores a schema-v1 SQLite backup, then saves it as schema v3", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "bahar-coffee-v1-")),
     database = new DesktopDatabase(directory),
     legacy = {
@@ -511,7 +538,7 @@ test("loads and restores a schema-v1 SQLite backup, then saves it as schema v2",
     assert.deepEqual(restored.state.supplierQuotes, []);
     assert.equal(
       database.db
-        .prepare("SELECT version FROM migration_history WHERE version=2")
+        .prepare(`SELECT version FROM migration_history WHERE version=${CURRENT_SCHEMA_VERSION}`)
         .get(),
       undefined,
     );
@@ -523,9 +550,9 @@ test("loads and restores a schema-v1 SQLite backup, then saves it as schema v2",
     assert.equal(restoredCurrent.revision, 2);
     assert.equal(
       database.db
-        .prepare("SELECT version FROM migration_history WHERE version=2")
+        .prepare(`SELECT version FROM migration_history WHERE version=${CURRENT_SCHEMA_VERSION}`)
         .get().version,
-      2,
+      CURRENT_SCHEMA_VERSION,
     );
     database.db.prepare("UPDATE app_state SET schema_version=99 WHERE id=1").run();
     assert.throws(() => database.loadState(), /UNSUPPORTED_SCHEMA/);
