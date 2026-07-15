@@ -54,11 +54,71 @@ export const getInvoiceNumber = (invoice: Row) => {
   return invoice.invoiceNumber || `BH-${date}-${stableHash(identity)}`;
 };
 
-const downloadUrl = (url: string, filename: string) => {
+const downloadBlob = (blob: Blob, filename: string) => {
+  const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = filename;
+  anchor.style.display = "none";
+  document.body.appendChild(anchor);
   anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+};
+
+const waitForPaint = () =>
+  new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+
+const inlineLoadedImages = async (root: HTMLElement) => {
+  const restores: Array<() => void> = [];
+
+  for (const image of root.querySelectorAll<HTMLImageElement>("img")) {
+    if (!image.complete || image.naturalWidth <= 0 || image.naturalHeight <= 0)
+      continue;
+
+    try {
+      const rect = image.getBoundingClientRect(),
+        width = Math.max(1, Math.round(rect.width * 2)),
+        height = Math.max(1, Math.round(rect.height * 2)),
+        canvas = document.createElement("canvas"),
+        context = canvas.getContext("2d");
+      if (!context) continue;
+
+      canvas.width = width;
+      canvas.height = height;
+      const scale = Math.min(
+          width / image.naturalWidth,
+          height / image.naturalHeight,
+        ),
+        drawWidth = image.naturalWidth * scale,
+        drawHeight = image.naturalHeight * scale;
+      context.drawImage(
+        image,
+        (width - drawWidth) / 2,
+        (height - drawHeight) / 2,
+        drawWidth,
+        drawHeight,
+      );
+
+      const originalSrc = image.getAttribute("src"),
+        originalSrcset = image.getAttribute("srcset");
+      image.removeAttribute("srcset");
+      image.setAttribute("src", canvas.toDataURL("image/png"));
+      restores.push(() => {
+        if (originalSrc == null) image.removeAttribute("src");
+        else image.setAttribute("src", originalSrc);
+        if (originalSrcset == null) image.removeAttribute("srcset");
+        else image.setAttribute("srcset", originalSrcset);
+      });
+      await image.decode?.().catch(() => undefined);
+    } catch (error) {
+      console.warn("[invoice-image] Could not inline an image", error);
+    }
+  }
+
+  return () => {
+    for (const restore of restores.reverse()) restore();
+  };
 };
 
 export default function InvoiceModal({
@@ -164,23 +224,62 @@ export default function InvoiceModal({
   }, [onClose]);
 
   const createPng = async () => {
-    if (!sheetRef.current) throw new Error("INVOICE_NOT_READY");
-    if (document.fonts?.ready) await document.fonts.ready;
-    const { toPng } = await import("html-to-image");
-    return toPng(sheetRef.current, {
-      pixelRatio: 2,
-      cacheBust: true,
-      backgroundColor: "#ffffff",
-    });
+    const sheet = sheetRef.current;
+    if (!sheet) throw new Error("INVOICE_NOT_READY");
+
+    sheet.classList.add("invoice-sheet--capture");
+    await waitForPaint();
+    const restoreImages = await inlineLoadedImages(sheet);
+
+    try {
+      const { toBlob } = await import("html-to-image"),
+        width = Math.ceil(sheet.getBoundingClientRect().width),
+        height = Math.ceil(
+          Math.max(sheet.scrollHeight, sheet.getBoundingClientRect().height),
+        ),
+        options = {
+          width,
+          height,
+          canvasWidth: width,
+          canvasHeight: height,
+          cacheBust: false,
+          skipFonts: true,
+          backgroundColor: "#ffffff",
+          filter: (node: HTMLElement) =>
+            !(node instanceof HTMLImageElement) ||
+            node.currentSrc.startsWith("data:") ||
+            node.src.startsWith("data:"),
+        };
+
+      let lastError: unknown;
+      for (const pixelRatio of [2, 1.5]) {
+        try {
+          const blob = await toBlob(sheet, { ...options, pixelRatio });
+          if (blob) return blob;
+          lastError = new Error("EMPTY_INVOICE_IMAGE");
+        } catch (error) {
+          lastError = error;
+          console.warn(
+            `[invoice-image] Capture at ${pixelRatio}x failed; retrying`,
+            error,
+          );
+        }
+      }
+      throw lastError || new Error("INVOICE_IMAGE_FAILED");
+    } finally {
+      restoreImages();
+      sheet.classList.remove("invoice-sheet--capture");
+    }
   };
 
   const downloadPng = async () => {
     setBusy(true);
     setMessage("");
     try {
-      downloadUrl(await createPng(), filename);
+      downloadBlob(await createPng(), filename);
       setMessage("تصویر فاکتور دانلود شد.");
-    } catch {
+    } catch (error) {
+      console.error("[invoice-image] Download failed", error);
       setMessage("ساخت تصویر فاکتور ناموفق بود؛ دوباره تلاش کنید.");
     } finally {
       setBusy(false);
@@ -191,8 +290,7 @@ export default function InvoiceModal({
     setBusy(true);
     setMessage("");
     try {
-      const url = await createPng();
-      const blob = await (await fetch(url)).blob();
+      const blob = await createPng();
       const file = new File([blob], filename, { type: "image/png" });
       if (navigator.share && navigator.canShare?.({ files: [file] })) {
         await navigator.share({
@@ -202,13 +300,16 @@ export default function InvoiceModal({
         });
         setMessage("فاکتور برای اشتراک آماده شد.");
       } else {
-        downloadUrl(url, filename);
+        downloadBlob(blob, filename);
         setMessage("اشتراک مستقیم پشتیبانی نمی‌شود؛ تصویر دانلود شد.");
       }
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError")
         setMessage("اشتراک لغو شد.");
-      else setMessage("اشتراک مستقیم ناموفق بود؛ از گزینه دانلود تصویر استفاده کنید.");
+      else {
+        console.error("[invoice-image] Share failed", error);
+        setMessage("اشتراک مستقیم ناموفق بود؛ از گزینه دانلود تصویر استفاده کنید.");
+      }
     } finally {
       setBusy(false);
     }

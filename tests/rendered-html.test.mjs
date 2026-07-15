@@ -27,7 +27,7 @@ test("server-renders the secure Bahar Coffee shell", async () => {
 });
 
 test("keeps desktop persistence sandboxed and private data out of source", async () => {
-  const [main, preload, desktopHtml, packageJson, gitignore, coffeeApp, invoiceModal, analytics, financialControls, managementReports, paymentAccounts, payments, currency, priceMonitor] =
+  const [main, preload, desktopHtml, packageJson, gitignore, coffeeApp, invoiceModal, invoiceCss, analytics, financialControls, managementReports, paymentAccounts, payments, currency, priceMonitor] =
     await Promise.all([
       readFile(new URL("../desktop/main.mjs", import.meta.url), "utf8"),
       readFile(new URL("../desktop/preload.cjs", import.meta.url), "utf8"),
@@ -36,6 +36,7 @@ test("keeps desktop persistence sandboxed and private data out of source", async
       readFile(new URL("../.gitignore", import.meta.url), "utf8"),
       readFile(new URL("../app/components/CoffeeApp.tsx", import.meta.url), "utf8"),
       readFile(new URL("../app/components/InvoiceModal.tsx", import.meta.url), "utf8"),
+      readFile(new URL("../app/invoice.css", import.meta.url), "utf8"),
       readFile(new URL("../app/components/Analytics.tsx", import.meta.url), "utf8"),
       readFile(new URL("../app/components/FinancialControlCenter.tsx", import.meta.url), "utf8"),
       readFile(new URL("../app/components/ManagementReports.tsx", import.meta.url), "utf8"),
@@ -82,6 +83,13 @@ test("keeps desktop persistence sandboxed and private data out of source", async
   assert.match(invoiceModal, /invoice\.invoiceNote/);
   assert.match(invoiceModal, /paymentAllocations/);
   assert.match(invoiceModal, /پرداخت‌های این فاکتور/);
+  assert.match(invoiceModal, /toBlob/);
+  assert.match(invoiceModal, /skipFonts:\s*true/);
+  assert.match(invoiceModal, /downloadBlob/);
+  assert.doesNotMatch(invoiceModal, /toPng/);
+  assert.match(invoiceCss, /size:\s*A5 portrait/);
+  assert.match(invoiceCss, /invoice-sheet--capture/);
+  assert.doesNotMatch(invoiceCss, /size:\s*A4/);
   assert.match(coffeeApp, /مبلغ نهایی قابل پرداخت پس از تخفیف/);
   assert.match(coffeeApp, /گردش حساب‌ها/);
   assert.match(coffeeApp, /paymentAccountId/);
