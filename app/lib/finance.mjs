@@ -24,25 +24,13 @@ const beanNamesMatch = (left, right) => {
 const inRange = (date, from, to) =>
   (!from || String(date || "") >= from) && (!to || String(date || "") <= to);
 
-const isCheckMethod = (method) => {
-  const value = String(method || "").trim().toLowerCase();
-  return value === "check" || value.includes("چک");
-};
-
-const isClearedCheck = (status) => {
-  const value = String(status || "").replace(/\u200c/g, "").trim().toLowerCase();
-  return ["cleared", "cashed", "وصولشده", "وصول شده"].includes(value);
-};
-
-const isPendingCheck = (status) => {
-  const value = String(status || "").replace(/\u200c/g, "").trim().toLowerCase();
-  return ["pending", "received", "deposited", "نزد ما", "در انتظار وصول"].includes(value);
-};
-
 const purchaseTotalMillion = (purchase) => {
   if (Number.isFinite(Number(purchase.total))) return n(purchase.total);
   return n(purchase.totalToman) / 1e6;
 };
+
+const saleTotalMillion = (sale) =>
+  sale?.totalToman != null ? n(sale.totalToman) / 1e6 : n(sale?.total);
 
 const purchaseUnitToman = (purchase) => {
   const kg = n(purchase?.kg);
@@ -652,13 +640,14 @@ const saleCogs = (data, sale) =>
  */
 export function calculateFinancials(data, { from, to } = {}) {
   const sales = (data.sales || [])
-    .filter((sale) => inRange(sale.date, from, to))
-    .map((sale, index) => ({
+    .map((sale, sourceIndex) => ({ sale, sourceIndex }))
+    .filter(({ sale }) => inRange(sale.date, from, to))
+    .map(({ sale, sourceIndex }) => ({
       ...sale,
-      _index: index,
-      _revenue: n(sale.total),
+      _index: sourceIndex,
+      _sourceIndex: sourceIndex,
+      _revenue: saleTotalMillion(sale),
       _cogs: saleCogs(data, sale),
-      _allocated: 0,
     }))
     .sort((a, b) => {
       const byDate = String(a.date || "").localeCompare(String(b.date || ""));
@@ -669,55 +658,10 @@ export function calculateFinancials(data, { from, to } = {}) {
       return byId || a._index - b._index;
     });
 
-  const clearedEvents = [];
-  for (const receipt of data.receipts || []) {
-    if (!isCheckMethod(receipt.method) && inRange(receipt.date, from, to)) {
-      clearedEvents.push({
-        customer: receipt.customer,
-        amount: Math.max(n(receipt.amount), 0),
-        date: receipt.date,
-        id: receipt.id,
-        saleId: receipt.saleId ?? receipt.invoiceId ?? null,
-      });
-    }
-  }
-  for (const check of data.checks || []) {
-    const date = check.clearedDate || check.date || check.receivedDate || check.due;
-    if (isClearedCheck(check.status) && inRange(date, from, to)) {
-      clearedEvents.push({
-        customer: check.customer,
-        amount: Math.max(n(check.amount), 0),
-        date,
-        id: check.id,
-        saleId: check.saleId ?? check.invoiceId ?? null,
-      });
-    }
-  }
-  clearedEvents.sort((a, b) =>
-    String(a.date || "").localeCompare(String(b.date || "")) ||
-    String(a.id ?? "").localeCompare(String(b.id ?? ""), "en", { numeric: true }),
-  );
-
-  for (const event of clearedEvents) {
-    let remaining = event.amount;
-    const allocate = (sale) => {
-      if (remaining <= 0 || sale.customer !== event.customer) return;
-      const open = Math.max(sale._revenue - sale._allocated, 0),
-        allocated = Math.min(open, remaining);
-      sale._allocated += allocated;
-      remaining -= allocated;
-    };
-    if (event.saleId != null) {
-      const target = sales.find((sale) =>
-        String(sale.id) === String(event.saleId) && sale.customer === event.customer,
-      );
-      if (target) allocate(target);
-    }
-    for (const sale of sales) {
-      if (remaining <= 0) break;
-      allocate(sale);
-    }
-  }
+  const customerLedger = buildCustomerLedger(data, { asOf: to }),
+    clearedEvents = customerLedger.clearedEvents.filter((event) =>
+      inRange(event.date, from, to),
+    );
 
   const revenue = sales.reduce((sum, sale) => sum + sale._revenue, 0);
   const cogs = sales.reduce((sum, sale) => sum + sale._cogs, 0);
@@ -734,20 +678,16 @@ export function calculateFinancials(data, { from, to } = {}) {
         0,
       );
   const clearedCash = clearedEvents.reduce((sum, event) => sum + event.amount, 0);
-  const pendingChecks = (data.checks || [])
-    .filter((check) => {
-      const date = check.receivedDate || check.date || check.due;
-      return isPendingCheck(check.status) && inRange(date, from, to);
-    })
-    .reduce((sum, check) => sum + Math.max(n(check.amount), 0), 0);
-  const customerLedger = buildCustomerLedger(data, { asOf: to }),
-    settledSaleIds = new Set(
+  const pendingChecks = customerLedger.pendingEvents
+      .filter((event) => inRange(event.date, from, to))
+      .reduce((sum, event) => sum + event.amount, 0),
+    settledSaleIndexes = new Set(
       customerLedger.invoices
         .filter((invoice) => invoice.total > 0 && invoice.open <= 1e-9)
-        .map((invoice) => String(invoice.saleId)),
+        .map((invoice) => invoice.sourceIndex),
     ),
     settledSales = sales.filter(
-      (sale) => sale._revenue > 0 && settledSaleIds.has(String(sale.id)),
+      (sale) => sale._revenue > 0 && settledSaleIndexes.has(sale._sourceIndex),
     );
   const settledRevenue = settledSales.reduce((sum, sale) => sum + sale._revenue, 0);
   const settledCogs = settledSales.reduce((sum, sale) => sum + sale._cogs, 0);

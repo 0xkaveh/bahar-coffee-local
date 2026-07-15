@@ -95,6 +95,14 @@ export function preparePeriodClose(data = {}, { periodKey } = {}) {
         code: "receipts_unassigned",
         message: "بعضی دریافت‌ها حساب مقصد ندارند",
       }] : []),
+      ...(paymentLedger.anomalies.length > 0 ? [{
+        code: "receipts_need_repair",
+        message: "بعضی دریافت‌ها یا چک‌های وصول‌شده تاریخ معتبر یا شناسه یکتا ندارند و باید اصلاح شوند",
+      }] : []),
+      ...(report.customerLedger.anomalies.length > 0 ? [{
+        code: "customer_ledger_ids_need_repair",
+        message: "بعضی فاکتورها یا پرداخت‌ها شناسه تکراری دارند و باید پیش از بستن ماه اصلاح شوند",
+      }] : []),
       ...(!reserveValid ? [{
         code: "working_capital_missing",
         message: "ذخیره سرمایه در گردش ثبت یا تکمیل نشده است",

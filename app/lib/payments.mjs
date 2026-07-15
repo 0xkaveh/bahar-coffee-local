@@ -48,18 +48,37 @@ export function getPaymentDestinations(settings = {}) {
   ];
 }
 
-const validDate = (value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value || ""));
+const validDate = (value) => {
+  const text = String(value || "");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return false;
+  const parsed = new Date(`${text}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === text;
+};
 
 export function buildPaymentLedger(data = {}, { from, to } = {}) {
   const destinations = getPaymentDestinations(data.settings),
     destinationById = new Map(destinations.map((destination) => [destination.id, destination])),
     bankIds = new Set(destinations.filter((destination) => destination.type === "bank").map((destination) => destination.id)),
-    rows = [];
+    rows = [],
+    anomalies = [],
+    seen = new Set();
 
   for (const receipt of data.receipts || []) {
     if (isCheckPaymentMethod(receipt.method)) continue;
     const date = String(receipt.date || "");
-    if ((from && validDate(date) && date < from) || (to && validDate(date) && date > to)) continue;
+    if (!validDate(date)) {
+      anomalies.push({ id: receipt.id ?? null, source: "receipt", reason: "invalid-date", date });
+      continue;
+    }
+    if (to && date > to) continue;
+    const id = String(receipt.id ?? `receipt-${rows.length}`),
+      dedupeKey = `receipt:${id}`;
+    if (seen.has(dedupeKey)) {
+      anomalies.push({ id, source: "receipt", reason: "duplicate-id", date });
+      continue;
+    }
+    seen.add(dedupeKey);
+    if (from && date < from) continue;
     const requestedDestination = isCashPaymentMethod(receipt.method)
         ? CASH_DESTINATION_ID
         : String(receipt.paymentAccountId || ""),
@@ -67,7 +86,7 @@ export function buildPaymentLedger(data = {}, { from, to } = {}) {
         ? requestedDestination
         : UNASSIGNED_DESTINATION_ID;
     rows.push({
-      id: String(receipt.id ?? `receipt-${rows.length}`),
+      id,
       source: "receipt",
       date,
       customer: receipt.customer || "بدون مشتری",
@@ -87,13 +106,25 @@ export function buildPaymentLedger(data = {}, { from, to } = {}) {
     const status = normalizeText(check.status);
     if (!["cleared", "cashed", "وصولشده", "وصول شده"].includes(status)) continue;
     const date = String(check.clearedDate || check.date || check.receivedDate || check.due || "");
-    if ((from && validDate(date) && date < from) || (to && validDate(date) && date > to)) continue;
+    if (!validDate(date)) {
+      anomalies.push({ id: check.id ?? null, source: "check", reason: "invalid-date", date });
+      continue;
+    }
+    if (to && date > to) continue;
+    const id = String(check.id ?? `check-${rows.length}`),
+      dedupeKey = `check:${id}`;
+    if (seen.has(dedupeKey)) {
+      anomalies.push({ id, source: "check", reason: "duplicate-id", date });
+      continue;
+    }
+    seen.add(dedupeKey);
+    if (from && date < from) continue;
     const requestedDestination = String(check.paymentAccountId || ""),
       destinationId = destinationById.has(requestedDestination)
         ? requestedDestination
         : UNASSIGNED_DESTINATION_ID;
     rows.push({
-      id: String(check.id ?? `check-${rows.length}`),
+      id,
       source: "check",
       date,
       customer: check.customer || "بدون مشتری",
@@ -128,6 +159,7 @@ export function buildPaymentLedger(data = {}, { from, to } = {}) {
 
   return {
     rows,
+    anomalies,
     destinations,
     totalsByDestination,
     total: rows.reduce((sum, row) => sum + row.amount, 0),

@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import Analytics from "./Analytics";
 import JalaliDateInput, { toFaDate } from "./JalaliDateInput";
 import MoneyInput from "./MoneyInput";
@@ -8,6 +8,10 @@ import SystemLog from "./SystemLog";
 import ManagementReports, { type ManagementReportAction } from "./ManagementReports";
 import FinancialControlCenter from "./FinancialControlCenter";
 import { BAHAR_WORKSPACE_ID, supabase } from "../lib/supabase";
+import {
+  rebaseWorkspaceState,
+  workspaceStatesEqual,
+} from "../lib/state-rebase.mjs";
 import {
   calculateFinancials,
   estimateCogsPerKgDetailed,
@@ -26,6 +30,7 @@ import {
   calculateInvestorSettlement,
   calculatePartnerBalances,
   EXPENSE_CATEGORIES,
+  normalizeCustomerName,
   normalizeExpenseCategory,
   summarizeExpenses,
 } from "../lib/accounting.mjs";
@@ -190,6 +195,13 @@ const renameProduct = (name: string) =>
       "میکس بحار": "اوکونومی",
     }) as R
   )[name] || name;
+const stateCollectionsWithIds = [
+  "purchases", "roasts", "products", "mixes", "customers", "sales",
+  "receipts", "checks", "expenses", "priceHistory", "supplierSources",
+  "supplierQuotes", "partnerSettlements", "investors", "investorPayments",
+  "supplierBills", "supplierPayments", "accountTransactions", "accountTransfers",
+  "periodClosures", "auditLog", "auditNotes", "trash", "adjustments",
+];
 const migrate = (x: R) => {
   const products = (Array.isArray(x.products) ? x.products : defaults.products).map(
       (p: R) => ({ ...p, name: renameProduct(p.name) }),
@@ -266,7 +278,7 @@ const migrate = (x: R) => {
             note: "مهاجرت از نسخه قبلی؛ تا ثبت واریز واقعی، تعهدی از سود کم نمی‌شود.",
           }]
         : [];
-  return {
+  const migrated: R = {
     ...defaults,
     ...x,
     purchases: effectivePurchases,
@@ -307,6 +319,13 @@ const migrate = (x: R) => {
     stateVersion: 3,
     settings: withPaymentAccounts(mergedSettings, getPaymentAccounts(mergedSettings)),
   };
+  for (const collection of stateCollectionsWithIds)
+    migrated[collection] = (migrated[collection] || []).map((row: R, index: number) =>
+      row?.id == null || String(row.id).trim() === ""
+        ? { ...row, id: `legacy-${collection}-${index}` }
+        : row,
+    );
+  return migrated;
 };
 defaults.settings.thanks = "با تشکر از انتخاب شما";
 const f = (n: number) =>
@@ -319,6 +338,14 @@ const fMoneyThousand = (millionToman: number) =>
   fThousandToman(Number(millionToman || 0) * 1_000_000);
 const moneyThousandLabel = (millionToman: number) =>
   `${fMoneyThousand(millionToman)} تومان`;
+const rowAmountMillion = (row: R) =>
+  row?.amountToman != null
+    ? Number(row.amountToman || 0) / 1_000_000
+    : Number(row?.amount || 0);
+const rowTotalMillion = (row: R) =>
+  row?.totalToman != null
+    ? Number(row.totalToman || 0) / 1_000_000
+    : Number(row?.total || 0);
 const isLikelyTomanEnteredAsThousand = (value: unknown) =>
   Number(value) >= 100_000;
 const thousandTomanHint =
@@ -392,6 +419,7 @@ const mergeSupplierDirectory = (
   return [...merged, ...oldById.values()];
 };
 export default function CoffeeApp() {
+  const receiptPreviewId = useId();
   const [data, setData] = useState<R>(defaults),
     [ready, setReady] = useState(false),
     [page, setPage] = useState(nav[0]),
@@ -430,18 +458,27 @@ export default function CoffeeApp() {
     });
   const desktopRevisionRef = useRef(0),
     cloudRevisionRef = useRef(0),
-    applyingCloudStateRef = useRef(false),
+    cloudBaseRef = useRef<{ revision: number; state: R } | null>(null),
+    cloudPendingRemoteRef = useRef<{ revision: number; state: R } | null>(null),
+    cloudSyncRunningRef = useRef(false),
+    cloudSyncRequestedRef = useRef(false),
+    cloudSyncRunnerRef = useRef<() => Promise<void>>(async () => {}),
     priceSyncingRef = useRef(false),
-    restoreInProgressRef = useRef(false);
+    restoreInProgressRef = useRef(false),
+    receiptSubmitLockRef = useRef(false),
+    latestDataRef = useRef(data),
+    desktopSaveQueueRef = useRef<Promise<any>>(Promise.resolve());
   const commitData = useCallback((update: R | ((current: R) => R), context: R = {}) => {
     setData((current: R) => {
-      const next = typeof update === "function" ? update(current) : update;
-      return withAudit(current, next, {
+      const next = typeof update === "function" ? update(current) : update,
+        audited = withAudit(current, next, {
         ...context,
         actorId: session?.user?.id || null,
         actorEmail: session?.user?.email || "سیستم",
         source: context.source || "manual",
       });
+      latestDataRef.current = audited;
+      return audited;
     });
   }, [session?.user?.email, session?.user?.id]);
 
@@ -472,8 +509,114 @@ export default function CoffeeApp() {
       window.removeEventListener("keydown", undoWithKeyboard);
     };
   }, [undoAction]);
-  const desktopSaveQueueRef=useRef<Promise<any>>(Promise.resolve()),latestDataRef=useRef(data);
-  const queueDesktopSave=(snapshot:R)=>{const api=window.baharDesktop;if(!api||restoreInProgressRef.current)return Promise.resolve();const task=desktopSaveQueueRef.current.catch(()=>{}).then(async()=>{const r=await api.saveState(snapshot,desktopRevisionRef.current);desktopRevisionRef.current=r.revision;setDesktopRevision(r.revision);setDesktopStatus("SQLite فعال");return r});desktopSaveQueueRef.current=task.catch(()=>{setDesktopStatus("SQLite خطا")});return task};
+  const queueDesktopSave=useCallback((snapshot:R)=>{const api=window.baharDesktop;if(!api||restoreInProgressRef.current)return Promise.resolve();const task=desktopSaveQueueRef.current.catch(()=>{}).then(async()=>{const r=await api.saveState(snapshot,desktopRevisionRef.current);desktopRevisionRef.current=r.revision;setDesktopRevision(r.revision);setDesktopStatus("SQLite فعال");return r});desktopSaveQueueRef.current=task.catch(()=>{setDesktopStatus("SQLite خطا")});return task},[]);
+  const requestCloudSync = useCallback(() => {
+    cloudSyncRequestedRef.current = true;
+    if (!cloudSyncRunningRef.current) void cloudSyncRunnerRef.current();
+  }, []);
+  useEffect(() => {
+    cloudSyncRunnerRef.current = async () => {
+    if (cloudSyncRunningRef.current || !cloudReady || !session?.user?.id) return;
+    cloudSyncRunningRef.current = true;
+    try {
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        cloudSyncRequestedRef.current = false;
+        const pending = cloudPendingRemoteRef.current,
+          acknowledged = cloudBaseRef.current;
+        if (pending && (!acknowledged || pending.revision > acknowledged.revision)) {
+          cloudPendingRemoteRef.current = null;
+          const rebased = rebaseWorkspaceState({
+            base: acknowledged?.state || pending.state,
+            local: latestDataRef.current,
+            remote: pending.state,
+          });
+          cloudBaseRef.current = pending;
+          cloudRevisionRef.current = pending.revision;
+          latestDataRef.current = rebased.state;
+          setData(rebased.state);
+          if (rebased.conflicts.length) {
+            setCloudStatus("تعارض هم‌زمان با حفظ نسخه محلی");
+            setMsg(`تغییر هم‌زمان در ${rebased.conflicts.length} فیلد ادغام شد؛ مقدار این دستگاه حفظ شد و جزئیات در لاگ دو کاربر قابل بررسی است.`);
+          } else {
+            setCloudStatus("تغییرات کاربر دیگر ادغام شد");
+          }
+          if (window.baharDesktop) void queueDesktopSave(rebased.state);
+        } else if (pending) {
+          cloudPendingRemoteRef.current = null;
+        }
+
+        const base = cloudBaseRef.current,
+          candidate = latestDataRef.current;
+        if (!base || workspaceStatesEqual(candidate, base.state)) {
+          setCloudStatus("آنلاین و همگام");
+          if (cloudSyncRequestedRef.current || cloudPendingRemoteRef.current) continue;
+          break;
+        }
+
+        const expectedRevision = base.revision,
+          { data: updated, error } = await supabase
+            .from("bahar_workspaces")
+            .update({
+              state: candidate,
+              revision: expectedRevision + 1,
+              updated_at: new Date().toISOString(),
+              updated_by: session.user.id,
+            })
+            .eq("id", BAHAR_WORKSPACE_ID)
+            .eq("revision", expectedRevision)
+            .select("revision");
+        if (error) {
+          setCloudStatus("خطا در ذخیره آنلاین — نسخه محلی محفوظ است");
+          setMsg("ذخیره آنلاین فعلاً ناموفق بود؛ دریافت و تغییرات این دستگاه حذف نشده‌اند و با اتصال بعدی دوباره همگام می‌شوند");
+          break;
+        }
+        if (updated?.length) {
+          const revision = Number(updated[0].revision || expectedRevision + 1);
+          if (!cloudBaseRef.current || revision >= cloudBaseRef.current.revision) {
+            cloudBaseRef.current = { revision, state: candidate };
+            cloudRevisionRef.current = revision;
+          }
+          setCloudStatus("آنلاین و همگام");
+          if (
+            !workspaceStatesEqual(latestDataRef.current, candidate) ||
+            cloudSyncRequestedRef.current ||
+            cloudPendingRemoteRef.current
+          )
+            continue;
+          break;
+        }
+
+        setCloudStatus("تعارض هم‌زمان؛ در حال ادغام امن…");
+        const { data: latest, error: latestError } = await supabase
+          .from("bahar_workspaces")
+          .select("state,revision")
+          .eq("id", BAHAR_WORKSPACE_ID)
+          .single();
+        if (latestError || !latest) {
+          setCloudStatus("خطا در دریافت نسخه جدید — نسخه محلی محفوظ است");
+          setMsg("نسخه آنلاین تازه دریافت نشد؛ تغییرات این دستگاه همچنان محفوظ است و بعداً دوباره تلاش می‌شود");
+          break;
+        }
+        const remote = {
+          revision: Number(latest.revision || 0),
+          state: migrate(latest.state),
+        };
+        if (
+          !cloudPendingRemoteRef.current ||
+          remote.revision > cloudPendingRemoteRef.current.revision
+        )
+          cloudPendingRemoteRef.current = remote;
+      }
+    } finally {
+      cloudSyncRunningRef.current = false;
+      if (cloudSyncRequestedRef.current || cloudPendingRemoteRef.current)
+        queueMicrotask(requestCloudSync);
+    }
+    };
+    return () => {
+      cloudSyncRunnerRef.current = async () => {};
+    };
+  }, [cloudReady, queueDesktopSave, requestCloudSync, session?.user?.id]);
   const runSupplierSync = useCallback(async (automatic = false) => {
     const api = window.baharDesktop;
     if (
@@ -632,10 +775,12 @@ export default function CoffeeApp() {
         return;
       }
       const shared = migrate(cloudRow.state);
-      applyingCloudStateRef.current = true;
+      const revision = Number(cloudRow.revision || 0);
+      cloudBaseRef.current = { revision, state: shared };
+      cloudPendingRemoteRef.current = null;
+      cloudRevisionRef.current = revision;
       latestDataRef.current = shared;
       setData(shared);
-      cloudRevisionRef.current = Number(cloudRow.revision || 0);
       setCloudStatus("آنلاین و همگام");
       setCloudReady(true);
       if (window.baharDesktop) void queueDesktopSave(shared);
@@ -654,19 +799,16 @@ export default function CoffeeApp() {
         (payload) => {
           const remote = payload.new as R,
             revision = Number(remote.revision || 0);
-          if (
-            !active ||
-            remote.updated_by === session.user.id ||
-            revision <= cloudRevisionRef.current
-          )
-            return;
+          if (!active) return;
+          const newestKnownRevision = Math.max(
+            cloudBaseRef.current?.revision || 0,
+            cloudPendingRemoteRef.current?.revision || 0,
+          );
+          if (revision <= newestKnownRevision) return;
           const shared = migrate(remote.state);
-          applyingCloudStateRef.current = true;
-          cloudRevisionRef.current = revision;
-          latestDataRef.current = shared;
-          setData(shared);
-          setCloudStatus("تغییرات کاربر دیگر دریافت شد");
-          if (window.baharDesktop) void queueDesktopSave(shared);
+          cloudPendingRemoteRef.current = { revision, state: shared };
+          setCloudStatus("تغییرات جدید دریافت شد؛ در حال ادغام…");
+          requestCloudSync();
         },
       )
       .subscribe();
@@ -674,60 +816,24 @@ export default function CoffeeApp() {
       active = false;
       void supabase.removeChannel(channel);
     };
-  }, [authReady, session?.user?.id, desktopReady]);
+  }, [authReady, session?.user?.id, desktopReady, queueDesktopSave, requestCloudSync]);
   useEffect(() => {
     if (ready && !window.baharDesktop)
       localStorage.setItem("bahar-coffee-data-v2", JSON.stringify(data));
   }, [data, ready]);
   useEffect(() => {
     if (!ready || !cloudReady || !session?.user?.id) return;
-    if (applyingCloudStateRef.current) {
-      applyingCloudStateRef.current = false;
+    latestDataRef.current = data;
+    if (cloudBaseRef.current && workspaceStatesEqual(data, cloudBaseRef.current.state))
       return;
-    }
-    const timer = setTimeout(() => {
-      void (async () => {
-        const expectedRevision = cloudRevisionRef.current,
-          { data: updated, error } = await supabase
-            .from("bahar_workspaces")
-            .update({
-              state: data,
-              revision: expectedRevision + 1,
-              updated_at: new Date().toISOString(),
-              updated_by: session.user.id,
-            })
-            .eq("id", BAHAR_WORKSPACE_ID)
-            .eq("revision", expectedRevision)
-            .select("revision");
-        if (error) {
-          setCloudStatus("خطا در ذخیره آنلاین");
-          setMsg("ذخیره آنلاین ناموفق بود؛ نسخه محلی حفظ شد");
-          return;
-        }
-        if (!updated?.length) {
-          setCloudStatus("تعارض هم‌زمان؛ در حال تازه‌سازی…");
-          const { data: latest } = await supabase
-            .from("bahar_workspaces")
-            .select("state,revision")
-            .eq("id", BAHAR_WORKSPACE_ID)
-            .single();
-          if (latest) {
-            const shared = migrate(latest.state);
-            applyingCloudStateRef.current = true;
-            cloudRevisionRef.current = Number(latest.revision || 0);
-            latestDataRef.current = shared;
-            setData(shared);
-            setMsg("تغییر هم‌زمان کاربر دیگر دریافت شد؛ دوباره تغییرت را ثبت کن");
-            setCloudStatus("آنلاین و همگام");
-          }
-          return;
-        }
-        cloudRevisionRef.current = Number(updated[0].revision);
-        setCloudStatus("آنلاین و همگام");
-      })();
-    }, 650);
+    const timer = setTimeout(requestCloudSync, 650);
     return () => clearTimeout(timer);
-  }, [data, ready, cloudReady, session?.user?.id]);
+  }, [data, ready, cloudReady, session?.user?.id, requestCloudSync]);
+  useEffect(() => {
+    const retry = () => requestCloudSync();
+    window.addEventListener("online", retry);
+    return () => window.removeEventListener("online", retry);
+  }, [requestCloudSync]);
   useEffect(()=>{latestDataRef.current=data},[data]);
   useEffect(() => {
     const api = window.baharDesktop,
@@ -759,8 +865,8 @@ export default function CoffeeApp() {
       }
     }, 400);
     return () => clearTimeout(t);
-  }, [data, desktopReady]);
-  useEffect(()=>{const api=window.baharDesktop;if(!api)return;return api.onFlushRequest(()=>{queueDesktopSave(latestDataRef.current).finally(()=>api.flushComplete())})},[desktopReady]);
+  }, [data, desktopReady, queueDesktopSave]);
+  useEffect(()=>{const api=window.baharDesktop;if(!api)return;return api.onFlushRequest(()=>{queueDesktopSave(latestDataRef.current).finally(()=>api.flushComplete())})},[desktopReady, queueDesktopSave]);
   const C = useMemo(() => {
     const purchased = Object.fromEntries(
         beans.map((b) => [
@@ -797,7 +903,7 @@ export default function CoffeeApp() {
             .reduce((s: number, item: R) => s + item.kg, 0),
       ]),
     );
-    const financial = calculateFinancials(data),
+    const financial = calculateFinancials(data, { to: localIsoDate() }),
       sales = financial.revenue,
       received = financial.clearedCash,
       expenses = financial.expenses,
@@ -829,7 +935,7 @@ export default function CoffeeApp() {
     expenseSummary = summarizeExpenses(data, { asOf: currentAccountingDate }),
     monthlyPartnerBalances = calculatePartnerBalances(data, {
       from: expenseSummary.bounds.month.from,
-      to: expenseSummary.bounds.month.to,
+      to: currentAccountingDate,
     }),
     investorSettlement = calculateInvestorSettlement(data, {
       asOf: currentAccountingDate,
@@ -839,8 +945,8 @@ export default function CoffeeApp() {
           (invoice: R) => String(invoice.saleId) === String(selectedInvoice.id),
         )
       : null,
-    selectedInvoiceCustomerLedger = selectedInvoice
-      ? customerLedger.customers.find((customer: R) => customer.customer === selectedInvoice.customer)
+    selectedInvoiceCustomerLedger = selectedInvoiceLedger
+      ? customerLedger.byCustomer[selectedInvoiceLedger.customerKey]
       : null,
     selectedInvoiceOtherBalance = Math.max(
       Number(selectedInvoiceCustomerLedger?.debt || 0) - Number(selectedInvoiceLedger?.open || 0),
@@ -1010,11 +1116,19 @@ export default function CoffeeApp() {
                     ...r,
                   },
                 ],
-          };
+        };
         if (key === "customers" && previous?.name && previous.name !== r.name) {
+          const previousNameKey = normalizeCustomerName(previous.name),
+            previousNameIsUnique = (current.customers || []).filter(
+              (customer: R) => normalizeCustomerName(customer.name) === previousNameKey,
+            ).length === 1;
           for (const related of ["sales", "receipts", "checks"])
             next[related] = (current[related] || []).map((item: R) =>
-              item.customer === previous.name ? { ...item, customer: r.name } : item,
+              (item.customerId != null
+                ? String(item.customerId) === String(previous.id)
+                : previousNameIsUnique && normalizeCustomerName(item.customer) === previousNameKey)
+                ? { ...item, customer: r.name, customerId: item.customerId ?? previous.id }
+                : item,
             );
         }
         return next;
@@ -1458,9 +1572,9 @@ export default function CoffeeApp() {
             settings={data.settings}
             products={data.products}
             paidAmount={selectedInvoiceLedger?.paid || 0}
-            remainingAmount={selectedInvoiceLedger?.open ?? selectedInvoice.total}
+            remainingAmount={selectedInvoiceLedger?.open ?? rowTotalMillion(selectedInvoice)}
             previousBalance={selectedInvoiceOtherBalance}
-            totalPayable={selectedInvoiceCustomerLedger?.debt ?? selectedInvoiceLedger?.open ?? selectedInvoice.total}
+            totalPayable={selectedInvoiceCustomerLedger?.debt ?? selectedInvoiceLedger?.open ?? rowTotalMillion(selectedInvoice)}
             paymentAllocations={(selectedInvoiceLedger?.allocations || []).map((allocation: R) => ({
               ...allocation,
               paymentAccountLabel:
@@ -1897,7 +2011,7 @@ export default function CoffeeApp() {
                     editing?.collection === "customers" &&
                     String(x.id) === editing.id
                   ) &&
-                  (String(x.name).trim() === name ||
+                  (normalizeCustomerName(x.name) === normalizeCustomerName(name) ||
                     String(x.phone).trim() === phone),
               )
             )
@@ -1939,7 +2053,9 @@ export default function CoffeeApp() {
                 className="link danger"
                 onClick={() => {
                   const hasHistory = [...data.sales, ...data.receipts, ...data.checks].some(
-                    (row: R) => row.customer === x.name,
+                    (row: R) => row.customerId != null
+                      ? String(row.customerId) === String(x.id)
+                      : normalizeCustomerName(row.customer) === normalizeCustomerName(x.name),
                   );
                   if (hasHistory)
                     return setMsg("این مشتری سابقه مالی دارد و برای حفظ حساب‌ها قابل حذف نیست؛ اطلاعاتش را ویرایش کنید.");
@@ -1956,29 +2072,48 @@ export default function CoffeeApp() {
       const customer = data.customers.find((row: R) => String(row.id) === String(selectedCustomerId));
       if (!customer)
         return <Card title="پرونده مشتری"><p>مشتری پیدا نشد.</p><button type="button" onClick={() => setPage("مشتریان")}>بازگشت</button></Card>;
-      const sales = data.sales.filter((sale: R) => sale.customer === customer.name),
-        lines = sales.flatMap((sale: R) => getSaleItems(sale).map((item: R) => ({ ...item, date: sale.date, saleId: sale.id }))),
-        ledger = customerLedger.customers.find((row: R) => row.customer === customer.name) || {
+      const ledger = customerLedger.customers.find((row: R) =>
+          row.customerId != null && String(row.customerId) === String(customer.id),
+        ) || {
           debt: 0, credit: 0, pendingChecks: 0, uncoveredDebt: 0, overdueDebt: 0, invoices: [],
         },
+        customerInvoiceIds = new Set(
+          (ledger.invoices || []).map((invoice: R) => String(invoice.saleId)),
+        ),
+        sales = data.sales.filter((sale: R) => customerInvoiceIds.has(String(sale.id))),
+        lines = sales.flatMap((sale: R) => getSaleItems(sale).map((item: R) => ({ ...item, date: sale.date, saleId: sale.id }))),
         ledgerBySale = new Map((ledger.invoices || []).map((invoice: R) => [String(invoice.saleId), invoice])),
         currentFa = toFaDate(localIsoDate()), currentMonth = currentFa.slice(0, 7), currentYear = currentFa.slice(0, 4),
         monthSales = sales.filter((sale: R) => toFaDate(sale.date).slice(0, 7) === currentMonth),
         yearSales = sales.filter((sale: R) => toFaDate(sale.date).slice(0, 4) === currentYear),
-        sumSales = (rows: R[]) => rows.reduce((sum: number, sale: R) => sum + Number(sale.total || 0), 0),
+        sumSales = (rows: R[]) => rows.reduce((sum: number, sale: R) => sum + rowTotalMillion(sale), 0),
         totalWeight = lines.reduce((sum: number, item: R) => sum + Number(item.kg || 0), 0),
         paidInvoices = (ledger.invoices || []).filter((invoice: R) => invoice.status === "paid" && invoice.paidAt),
         averagePaymentDays = paidInvoices.length
           ? paidInvoices.reduce((sum: number, invoice: R) => sum + Math.max(Math.round((new Date(`${invoice.paidAt}T00:00:00Z`).getTime() - new Date(`${invoice.date}T00:00:00Z`).getTime()) / 86_400_000), 0), 0) / paidInvoices.length
           : null,
         paymentRows = [
-          ...data.receipts.filter((row: R) => row.customer === customer.name && !String(row.method || "").includes("چک")).map((row: R) => ({ ...row, displayDate: row.date, displayMethod: row.method || "دریافت", displayStatus: "وصول‌شده" })),
-          ...data.checks.filter((row: R) => row.customer === customer.name).map((row: R) => ({ ...row, displayDate: row.receivedDate || row.date || row.due, displayMethod: "چک", displayStatus: row.status })),
+          ...customerLedger.clearedEvents
+            .filter((event: R) => event.customerKey === ledger.key)
+            .map((event: R) => ({
+              ...event,
+              displayDate: event.date,
+              displayMethod: event.source === "check" ? "چک" : event.method || "دریافت",
+              displayStatus: "وصول‌شده",
+            })),
+          ...customerLedger.pendingEvents
+            .filter((event: R) => event.customerKey === ledger.key)
+            .map((event: R) => ({
+              ...event,
+              displayDate: event.date,
+              displayMethod: "چک",
+              displayStatus: "در انتظار وصول",
+            })),
         ].sort((a: R, b: R) => String(b.displayDate || "").localeCompare(String(a.displayDate || ""))),
         paymentMethods = Object.values(paymentRows.reduce((map: R, row: R) => {
           const key = row.displayMethod || "نامشخص";
           map[key] ??= { method: key, amount: 0, count: 0 };
-          map[key].amount += Number(row.amount || 0); map[key].count += 1;
+          map[key].amount += rowAmountMillion(row); map[key].count += 1;
           return map;
         }, {})),
         productSummary = Object.values(lines.reduce((map: R, item: R) => {
@@ -1987,12 +2122,12 @@ export default function CoffeeApp() {
           return map;
         }, {})).sort((a: any, b: any) => b.amount - a.amount),
         lastSale = [...sales].sort((a: R, b: R) => String(b.date || "").localeCompare(String(a.date || "")))[0],
-        largestSale = [...sales].sort((a: R, b: R) => Number(b.total || 0) - Number(a.total || 0))[0];
+        largestSale = [...sales].sort((a: R, b: R) => rowTotalMillion(b) - rowTotalMillion(a))[0];
       return (
         <>
           <div className="customer-profile-head">
             <div><button type="button" className="link" onClick={() => setPage("مشتریان")}>← بازگشت به مشتریان</button><span className="section-kicker">پرونده ۳۶۰ درجه مشتری</span><h2>{customer.name}</h2><p>{customer.company || "مشتری حقیقی"} · <span dir="ltr">{customer.phone}</span></p></div>
-            <div className="dashboard-actions"><button type="button" onClick={() => { resetForm(); setForm({ ...freshForm(), customer: customer.name }); setPage("فروش و فاکتورها"); }}>فاکتور جدید</button><button type="button" onClick={() => { resetForm(); setForm({ ...freshForm(), customer: customer.name }); setPage("دریافت‌ها"); }}>ثبت دریافت</button></div>
+            <div className="dashboard-actions"><button type="button" onClick={() => { resetForm(); setForm({ ...freshForm(), customer: customer.name, customerId: customer.id }); setPage("فروش و فاکتورها"); }}>فاکتور جدید</button><button type="button" onClick={() => { resetForm(); setForm({ ...freshForm(), customer: customer.name, customerId: customer.id }); setPage("دریافت‌ها"); }}>ثبت دریافت</button></div>
           </div>
           <div className="customer-kpis">
             <KpiCard label="بدهی فعلی" value={moneyThousandLabel(ledger.debt)} tone={ledger.debt > 0 ? "danger" : "success"} />
@@ -2006,12 +2141,12 @@ export default function CoffeeApp() {
           </div>
           <div className="grid2 customer-profile-grid">
             <Card title="مشخصات و یادداشت‌ها"><dl className="customer-details"><div><dt>نام</dt><dd>{customer.name}</dd></div><div><dt>مجموعه</dt><dd>{customer.company || "—"}</dd></div><div><dt>تلفن</dt><dd dir="ltr">{customer.phone}</dd></div><div><dt>ایمیل</dt><dd dir="ltr">{customer.email || "—"}</dd></div><div><dt>کد ملی / شناسه</dt><dd>{customer.nationalId || "—"}</dd></div><div><dt>آدرس‌ها</dt><dd>{(customer.addresses || []).join(" | ") || "—"}</dd></div><div className="full"><dt>یادداشت</dt><dd>{customer.notes || "—"}</dd></div></dl></Card>
-            <Card title="الگوی خرید و پرداخت"><div className="customer-insights"><p><span>کل خرید تاریخی</span><b>{moneyThousandLabel(sumSales(sales))}</b></p><p><span>تعداد فاکتور</span><b>{f(sales.length)}</b></p><p><span>میانگین مبلغ فاکتور</span><b>{moneyThousandLabel(sales.length ? sumSales(sales) / sales.length : 0)}</b></p><p><span>بزرگ‌ترین فاکتور</span><b>{largestSale ? moneyThousandLabel(largestSale.total) : "—"}</b></p><p><span>آخرین خرید</span><b>{lastSale ? toFaDate(lastSale.date) : "—"}</b></p><p><span>بدهی سررسیدگذشته</span><b>{moneyThousandLabel(ledger.overdueDebt)}</b></p></div><div className="payment-methods">{paymentMethods.length ? paymentMethods.map((row: any) => <span key={row.method}>{row.method}: {moneyThousandLabel(row.amount)} · {f(row.count)} بار</span>) : <span>هنوز روش پرداختی ثبت نشده است.</span>}</div></Card>
+            <Card title="الگوی خرید و پرداخت"><div className="customer-insights"><p><span>کل خرید تاریخی</span><b>{moneyThousandLabel(sumSales(sales))}</b></p><p><span>تعداد فاکتور</span><b>{f(sales.length)}</b></p><p><span>میانگین مبلغ فاکتور</span><b>{moneyThousandLabel(sales.length ? sumSales(sales) / sales.length : 0)}</b></p><p><span>بزرگ‌ترین فاکتور</span><b>{largestSale ? moneyThousandLabel(rowTotalMillion(largestSale)) : "—"}</b></p><p><span>آخرین خرید</span><b>{lastSale ? toFaDate(lastSale.date) : "—"}</b></p><p><span>بدهی سررسیدگذشته</span><b>{moneyThousandLabel(ledger.overdueDebt)}</b></p></div><div className="payment-methods">{paymentMethods.length ? paymentMethods.map((row: any) => <span key={row.method}>{row.method}: {moneyThousandLabel(row.amount)} · {f(row.count)} بار</span>) : <span>هنوز روش پرداختی ثبت نشده است.</span>}</div></Card>
           </div>
-          <div className="card table"><div className="table-heading"><h2>سوابق فاکتورها</h2><p>همه مبالغ به تومان</p></div><div className="scroll"><table><thead><tr><th>تاریخ</th><th>اقلام</th><th>وزن</th><th>مبلغ (تومان)</th><th>پرداخت‌شده</th><th>مانده</th><th>سررسید</th><th>فاکتور</th></tr></thead><tbody>{sales.length ? [...sales].sort((a: R, b: R) => String(b.date).localeCompare(String(a.date))).map((sale: R) => { const inv: R = ledgerBySale.get(String(sale.id)) || {}; return <tr key={sale.id}><td>{toFaDate(sale.date)}</td><td>{getSaleItems(sale).map((item: R) => item.product).join(" + ")}</td><td>{fm(getSaleItems(sale).reduce((sum: number, item: R) => sum + item.kg, 0))} kg</td><td>{fMoneyThousand(sale.total)}</td><td>{fMoneyThousand(inv.paid || 0)}</td><td className={(inv.open || 0) > 0 ? "money-negative" : "money-positive"}>{fMoneyThousand(inv.open || 0)}</td><td>{sale.dueDate ? toFaDate(sale.dueDate) : "—"}</td><td><button type="button" className="link" onClick={() => invoice(sale)}>مشاهده</button></td></tr>; }) : <tr><td colSpan={8} className="empty-row">هنوز فاکتوری ثبت نشده است.</td></tr>}</tbody></table></div></div>
+          <div className="card table"><div className="table-heading"><h2>سوابق فاکتورها</h2><p>همه مبالغ به تومان</p></div><div className="scroll"><table><thead><tr><th>تاریخ</th><th>اقلام</th><th>وزن</th><th>مبلغ (تومان)</th><th>پرداخت‌شده</th><th>مانده</th><th>سررسید</th><th>فاکتور</th></tr></thead><tbody>{sales.length ? [...sales].sort((a: R, b: R) => String(b.date).localeCompare(String(a.date))).map((sale: R) => { const inv: R = ledgerBySale.get(String(sale.id)) || {}; return <tr key={sale.id}><td>{toFaDate(sale.date)}</td><td>{getSaleItems(sale).map((item: R) => item.product).join(" + ")}</td><td>{fm(getSaleItems(sale).reduce((sum: number, item: R) => sum + item.kg, 0))} kg</td><td>{fMoneyThousand(rowTotalMillion(sale))}</td><td>{fMoneyThousand(inv.paid || 0)}</td><td className={(inv.open || 0) > 0 ? "money-negative" : "money-positive"}>{fMoneyThousand(inv.open || 0)}</td><td>{sale.dueDate ? toFaDate(sale.dueDate) : "—"}</td><td><button type="button" className="link" onClick={() => invoice(sale)}>مشاهده</button></td></tr>; }) : <tr><td colSpan={8} className="empty-row">هنوز فاکتوری ثبت نشده است.</td></tr>}</tbody></table></div></div>
           <div className="grid2 customer-history-grid">
             <Card title="محصولات خریداری‌شده"><div className="rows">{productSummary.length ? productSummary.map((row: any) => <div key={row.product}><span>{row.product}</span><b>{fm(row.kg)} kg · {moneyThousandLabel(row.amount)}</b></div>) : <p className="hint">هنوز خریدی ثبت نشده است.</p>}</div></Card>
-            <div className="card table"><div className="table-heading"><h2>سوابق پرداخت</h2><p>همه مبالغ به تومان</p></div><div className="scroll"><table><thead><tr><th>تاریخ</th><th>روش</th><th>وضعیت</th><th>مبلغ (تومان)</th></tr></thead><tbody>{paymentRows.length ? paymentRows.map((row: R, index: number) => <tr key={row.id ?? index}><td>{toFaDate(row.displayDate)}</td><td>{row.displayMethod}</td><td>{row.displayStatus}</td><td>{fMoneyThousand(row.amount)}</td></tr>) : <tr><td colSpan={4} className="empty-row">هنوز پرداختی ثبت نشده است.</td></tr>}</tbody></table></div></div>
+            <div className="card table"><div className="table-heading"><h2>سوابق پرداخت</h2><p>همه مبالغ به تومان</p></div><div className="scroll"><table><thead><tr><th>تاریخ</th><th>روش</th><th>وضعیت</th><th>مبلغ (تومان)</th></tr></thead><tbody>{paymentRows.length ? paymentRows.map((row: R, index: number) => <tr key={row.id ?? index}><td>{toFaDate(row.displayDate)}</td><td>{row.displayMethod}</td><td>{row.displayStatus}</td><td>{fMoneyThousand(rowAmountMillion(row))}</td></tr>) : <tr><td colSpan={4} className="empty-row">هنوز پرداختی ثبت نشده است.</td></tr>}</tbody></table></div></div>
           </div>
         </>
       );
@@ -2074,11 +2209,24 @@ export default function CoffeeApp() {
                         <td>{customer.oldestOpenDate ? toFaDate(customer.oldestOpenDate) : "—"}</td>
                         <td><span className={`debt-status ${customer.overdueDebt > 0 ? "overdue" : customer.debt > 0 ? "open" : "credit"}`}>{status}</span></td>
                         <td>
-                          <div className="row-actions"><button type="button" className="link" onClick={() => { const matched = data.customers.find((row: R) => row.name === customer.customer); if (matched) { setSelectedCustomerId(String(matched.id)); setPage("پرونده مشتری"); } }}>پرونده</button><button
+                          <div className="row-actions"><button type="button" className="link" onClick={() => {
+                            const byName = data.customers.filter(
+                                (row: R) => normalizeCustomerName(row.name) === normalizeCustomerName(customer.customer),
+                              ),
+                              matched = customer.customerId != null
+                                ? data.customers.find((row: R) => String(row.id) === String(customer.customerId))
+                                : byName.length === 1 ? byName[0] : null;
+                            if (matched) { setSelectedCustomerId(String(matched.id)); setPage("پرونده مشتری"); }
+                            else setMsg("هویت این مانده بین چند مشتری هم‌نام مبهم است؛ ابتدا پرونده‌های مشتری را اصلاح کنید");
+                          }}>پرونده</button><button
                             type="button"
                             className="link"
                             onClick={() => {
-                              setForm({ ...freshForm(), customer: customer.customer });
+                              setForm({
+                                ...freshForm(),
+                                customer: customer.customer,
+                                customerId: customer.customerId ?? null,
+                              });
                               setPage("دریافت‌ها");
                             }}
                           >
@@ -2137,7 +2285,7 @@ export default function CoffeeApp() {
         sum = (fn: (x: R) => boolean) =>
           clearedReceiptRows
             .filter(fn)
-            .reduce((s: number, x: R) => s + (+x.amount || 0), 0),
+            .reduce((s: number, x: R) => s + rowAmountMillion(x), 0),
         receiptKpis = [
           ["امروز", sum((x: R) => x.date === nowIso)],
           [
@@ -2162,18 +2310,132 @@ export default function CoffeeApp() {
         paymentDestinations = getPaymentDestinations(data.settings),
         bankDestinations = paymentDestinations.filter((destination: R) => destination.type === "bank"),
         receiptMethod = form.method || "کارت به کارت",
-        receiptCustomer = form.customer || data.customers[0]?.name || "",
+        editingReceiptId = editing?.collection === "receipts" ? editing.id : null,
+        editingReceipt = editingReceiptId
+          ? data.receipts.find((row: R) => String(row.id) === editingReceiptId)
+          : null,
+        requestedReceiptCustomerId = String(form.customerId || "").trim(),
+        namedReceiptCustomers = form.customer
+          ? data.customers.filter(
+              (row: R) => normalizeCustomerName(row.name) === normalizeCustomerName(form.customer),
+            )
+          : [],
+        receiptCustomerRow =
+          data.customers.find((row: R) => String(row.id) === requestedReceiptCustomerId) ||
+          (namedReceiptCustomers.length === 1 ? namedReceiptCustomers[0] : null) ||
+          (!form.customer && !requestedReceiptCustomerId ? data.customers[0] : null),
+        receiptCustomerId = receiptCustomerRow?.id != null
+          ? String(receiptCustomerRow.id)
+          : "",
+        receiptCustomer = receiptCustomerRow?.name || form.customer || "",
+        receiptPreviewAsOf = currentAccountingDate,
+        futureReceiptDate = isIsoDate(form.date) && form.date > currentAccountingDate,
+        receiptBaselineData = editingReceiptId
+          ? {
+              ...data,
+              receipts: data.receipts.filter((row: R) => String(row.id) !== editingReceiptId),
+            }
+          : data,
+        receiptBaselineLedger = editingReceiptId || receiptPreviewAsOf !== currentAccountingDate
+          ? buildCustomerLedger(receiptBaselineData, { asOf: receiptPreviewAsOf })
+          : customerLedger,
+        findReceiptCustomer = (ledger: R) => ledger.customers.find((row: R) =>
+          receiptCustomerId
+            ? String(row.customerId) === receiptCustomerId
+            : normalizeCustomerName(row.customer) === normalizeCustomerName(receiptCustomer),
+        ),
+        receiptCustomerLedger = findReceiptCustomer(receiptBaselineLedger),
+        receiptInvoiceIds = new Set(
+          (receiptCustomerLedger?.invoices || []).map((invoice: R) => String(invoice.saleId)),
+        ),
         receiptInvoices = data.sales
-          .filter((sale: R) => sale.customer === receiptCustomer)
-          .sort((a: R, b: R) => String(b.date || "").localeCompare(String(a.date || ""))),
+          .filter((sale: R) =>
+            (!isIsoDate(sale.date) || sale.date <= receiptPreviewAsOf) &&
+            (receiptInvoiceIds.has(String(sale.id)) ||
+              (receiptCustomerRow?.id != null && sale.customerId != null &&
+                String(sale.customerId) === String(receiptCustomerRow.id)) ||
+              (sale.customerId == null && namedReceiptCustomers.length === 1 &&
+                normalizeCustomerName(sale.customer) === normalizeCustomerName(receiptCustomer))),
+          )
+          .sort((a: R, b: R) =>
+            String(b.date || "").localeCompare(String(a.date || "")) ||
+            data.sales.indexOf(b) - data.sales.indexOf(a),
+          ),
+        latestReceiptInvoice = receiptInvoices[0] || null,
+        latestReceiptLedger = latestReceiptInvoice
+          ? receiptBaselineLedger.invoices.find((invoice: R) => String(invoice.saleId) === String(latestReceiptInvoice.id))
+          : null,
         selectedReceiptInvoice = receiptInvoices.find((sale: R) => String(sale.id) === String(form.saleId || "")),
         selectedReceiptLedger = selectedReceiptInvoice
-          ? customerLedger.invoices.find((invoice: R) => String(invoice.saleId) === String(selectedReceiptInvoice.id))
+          ? receiptBaselineLedger.invoices.find((invoice: R) => String(invoice.saleId) === String(selectedReceiptInvoice.id))
           : null,
+        receiptFormAmount = form.amountToman != null
+          ? Number(form.amountToman || 0) / 1_000_000
+          : Number(form.amount || 0),
+        receiptAmountIsValid = Number.isFinite(receiptFormAmount) && receiptFormAmount > 0,
+        receiptAmount = receiptAmountIsValid ? receiptFormAmount : 0,
+        receiptProjectedLedger = receiptAmount > 0
+          ? buildCustomerLedger({
+              ...receiptBaselineData,
+              receipts: [
+                ...receiptBaselineData.receipts,
+                {
+                  id: `receipt-preview-${receiptPreviewId}`,
+                  date: form.date || currentAccountingDate,
+                  customer: receiptCustomer,
+                  customerId: receiptCustomerRow?.id ?? null,
+                  saleId: form.saleId || null,
+                  amount: receiptAmount,
+                  method: receiptMethod,
+                },
+              ],
+            }, { asOf: receiptPreviewAsOf })
+          : receiptBaselineLedger,
+        projectedReceiptCustomer = findReceiptCustomer(receiptProjectedLedger),
+        currentReceiptDebt = Number(receiptCustomerLedger?.debt || 0),
+        currentReceiptCredit = Number(receiptCustomerLedger?.credit || 0),
+        projectedReceiptDebt = Number(projectedReceiptCustomer?.debt || 0),
+        projectedReceiptCredit = Number(projectedReceiptCustomer?.credit || 0),
+        addedReceiptCredit = Math.max(projectedReceiptCredit - currentReceiptCredit, 0),
+        selectedReceiptSpill = selectedReceiptLedger
+          ? Math.max(receiptAmount - Number(selectedReceiptLedger.open || 0), 0)
+          : 0,
+        overpaymentRequiresConfirmation = receiptAmount > 0 && addedReceiptCredit > 1e-9,
+        overpaymentConfirmationKey = [
+          receiptCustomerRow?.id || receiptCustomer,
+          form.date || "",
+          form.saleId || "auto",
+          receiptAmount.toFixed(6),
+          addedReceiptCredit.toFixed(6),
+        ].join("|"),
+        overpaymentConfirmedForCurrentValues =
+          form.overpaymentConfirmationKey === overpaymentConfirmationKey,
+        editingCustomerChanged = Boolean(
+          editingReceipt && (editingReceipt.customerId != null
+            ? String(editingReceipt.customerId) !== receiptCustomerId
+            : editingReceipt.customer !== receiptCustomer),
+        ),
         selectedPaymentAccountId = isCashPaymentMethod(receiptMethod)
           ? CASH_DESTINATION_ID
           : String(form.paymentAccountId ?? (editing?.collection === "receipts" ? "" : bankDestinations[0]?.id || "")),
-        destinationById = new Map(paymentDestinations.map((destination: R) => [String(destination.id), destination]));
+        destinationById = new Map(paymentDestinations.map((destination: R) => [String(destination.id), destination])),
+        receiptTrackingRef = String(form.trackingRef || "").trim(),
+        duplicateReceipt = receiptAmountIsValid && receiptCustomerId
+          ? data.receipts.find((row: R) => {
+              if (editingReceiptId && String(row.id) === editingReceiptId) return false;
+              const sameCustomer = row.customerId != null
+                ? String(row.customerId) === receiptCustomerId
+                : namedReceiptCustomers.length === 1 &&
+                  normalizeCustomerName(row.customer) === normalizeCustomerName(receiptCustomer);
+              return sameCustomer &&
+                row.date === form.date &&
+                Math.abs(rowAmountMillion(row) - receiptAmount) <= 1e-9 &&
+                String(row.method || "") === receiptMethod &&
+                String(row.paymentAccountId || "") === String(selectedPaymentAccountId || "") &&
+                String(row.saleId || "") === String(form.saleId || "") &&
+                String(row.trackingRef || "").trim() === receiptTrackingRef;
+            })
+          : null;
       return (
         <>
           <div className="receipt-kpis">
@@ -2191,31 +2453,119 @@ export default function CoffeeApp() {
             fields={
               <>
                 {inp("date", "تاریخ", "date")}
-                {sel(
-                  "customer",
-                  "مشتری",
-                  data.customers.map((x: R) => x.name),
-                )}
+                <label>
+                  مشتری
+                  <select
+                    value={receiptCustomerId}
+                    onChange={(event) => {
+                      const selectedCustomer = data.customers.find(
+                        (customer: R) => String(customer.id) === event.target.value,
+                      );
+                      setForm({
+                        ...form,
+                        customerId: selectedCustomer?.id ?? null,
+                        customer: selectedCustomer?.name || "",
+                        saleId: "",
+                        overpaymentConfirmationKey: "",
+                      });
+                    }}
+                  >
+                    {!receiptCustomerId && <option value="">مشتری معتبر را انتخاب کنید</option>}
+                    {data.customers.map((customer: R) => <option key={customer.id} value={String(customer.id)}>{customer.name}</option>)}
+                  </select>
+                </label>
+                <div className="receipt-customer-context full-field">
+                  <div className="receipt-context-head">
+                    <div>
+                      <span>آخرین فاکتور مشتری</span>
+                      <b>{latestReceiptInvoice ? `${getInvoiceNumber(latestReceiptInvoice)} · ${toFaDate(latestReceiptInvoice.date)}` : "هنوز فاکتوری ثبت نشده"}</b>
+                    </div>
+                    {editingReceiptId && <small>در حالت ویرایش، دریافت قبلی از مبنا خارج و مبلغ جدید جایگزین می‌شود.</small>}
+                  </div>
+                  {editingCustomerChanged && (
+                    <p className="receipt-edit-warning">این دریافت از «{editingReceipt.customer}» جدا می‌شود و مانده آن مشتری دوباره محاسبه خواهد شد.</p>
+                  )}
+                  <div className="receipt-context-grid">
+                    <div><span>مبلغ آخرین فاکتور</span><strong>{latestReceiptInvoice ? moneyThousandLabel(latestReceiptLedger?.total ?? rowTotalMillion(latestReceiptInvoice)) : "—"}</strong></div>
+                    <div><span>مانده آخرین فاکتور</span><strong>{latestReceiptInvoice ? moneyThousandLabel(latestReceiptLedger?.open ?? rowTotalMillion(latestReceiptInvoice)) : "—"}</strong></div>
+                    <div><span>{editingReceiptId ? "بدهی قبل از این دریافت" : "کل بدهی فعلی مشتری"}</span><strong className={currentReceiptDebt > 0 ? "money-negative" : "money-positive"}>{moneyThousandLabel(currentReceiptDebt)}</strong></div>
+                    <div><span>{editingReceiptId ? "اعتبار قبل از این دریافت" : "اعتبار فعلی مشتری"}</span><strong className={currentReceiptCredit > 0 ? "money-positive" : ""}>{moneyThousandLabel(currentReceiptCredit)}</strong></div>
+                  </div>
+                </div>
                 <label>
                   فاکتور مرتبط
                   <select
                     value={form.saleId || ""}
-                    onChange={(event) => setForm({ ...form, saleId: event.target.value })}
+                    onChange={(event) => setForm({ ...form, saleId: event.target.value, overpaymentConfirmationKey: "" })}
                   >
                     <option value="">تخصیص خودکار به قدیمی‌ترین بدهی</option>
                     {receiptInvoices.map((sale: R) => {
-                      const ledgerInvoice = customerLedger.invoices.find((invoice: R) => String(invoice.saleId) === String(sale.id));
-                      return <option key={sale.id} value={String(sale.id)}>{getInvoiceNumber(sale)} · {toFaDate(sale.date)} · مانده {moneyThousandLabel(ledgerInvoice?.open ?? sale.total)}</option>;
+                      const ledgerInvoice = receiptBaselineLedger.invoices.find((invoice: R) => String(invoice.saleId) === String(sale.id)),
+                        open = Number(ledgerInvoice?.open ?? rowTotalMillion(sale)),
+                        isEditingLinkedInvoice = editingReceipt && String(editingReceipt.saleId || "") === String(sale.id),
+                        settled = open <= 1e-9 && !isEditingLinkedInvoice;
+                      return <option key={sale.id} value={String(sale.id)} disabled={settled}>{getInvoiceNumber(sale)} · {toFaDate(sale.date)} · {settled ? "تسویه‌شده" : `مانده ${moneyThousandLabel(open)}`}</option>;
                     })}
                   </select>
                 </label>
-                {inp("amount", "مبلغ", "money-million")}
-                {selectedReceiptLedger?.open > 0 && (
-                  <button
-                    type="button"
-                    className="fill-balance"
-                    onClick={() => setForm({ ...form, amount: selectedReceiptLedger.open })}
-                  >ثبت کل مانده: {moneyThousandLabel(selectedReceiptLedger.open)}</button>
+                <MoneyInput
+                  label="مبلغ دریافتی"
+                  value={form.amount == null && form.amountToman == null ? null : receiptFormAmount * 1_000_000}
+                  onValueChange={(value) => setForm({
+                    ...form,
+                    amount: value == null ? null : value / 1_000_000,
+                    amountToman: value,
+                    overpaymentConfirmationKey: "",
+                  })}
+                  unit="تومان"
+                  example="50.000.000"
+                />
+                <div className="receipt-balance-actions full-field">
+                  {selectedReceiptLedger?.open > 0 && (
+                    <button
+                      type="button"
+                      className="fill-balance"
+                      onClick={() => setForm({ ...form, amount: selectedReceiptLedger.open, amountToman: Math.round(selectedReceiptLedger.open * 1_000_000), overpaymentConfirmationKey: "" })}
+                    >تسویه مانده فاکتور انتخاب‌شده: {moneyThousandLabel(selectedReceiptLedger.open)}</button>
+                  )}
+                  {currentReceiptDebt > 0 && (
+                    <button
+                      type="button"
+                      className="fill-balance"
+                      onClick={() => setForm({ ...form, amount: currentReceiptDebt, amountToman: Math.round(currentReceiptDebt * 1_000_000), overpaymentConfirmationKey: "" })}
+                    >تسویه کل بدهی مشتری: {moneyThousandLabel(currentReceiptDebt)}</button>
+                  )}
+                </div>
+                <div className={`receipt-projection full-field ${overpaymentRequiresConfirmation ? "has-warning" : ""}`}>
+                  <div><span>مبلغ دریافت واردشده</span><strong>{moneyThousandLabel(receiptAmount)}</strong></div>
+                  <div><span>بدهی پس از ثبت</span><strong className={projectedReceiptDebt > 0 ? "money-negative" : "money-positive"}>{moneyThousandLabel(projectedReceiptDebt)}</strong></div>
+                  <div><span>اعتبار مشتری پس از ثبت</span><strong className={projectedReceiptCredit > 0 ? "money-positive" : ""}>{moneyThousandLabel(projectedReceiptCredit)}</strong></div>
+                  <p>با ثبت این دریافت، بدهی مشتری از {moneyThousandLabel(currentReceiptDebt)} به {moneyThousandLabel(projectedReceiptDebt)} می‌رسد.</p>
+                  {futureReceiptDate && (
+                    <p className="receipt-credit-warning">تاریخ دریافت نمی‌تواند آینده باشد؛ تا اصلاح تاریخ، این مبلغ در مانده اعمال نمی‌شود.</p>
+                  )}
+                  {selectedReceiptSpill > 1e-9 && !overpaymentRequiresConfirmation && (
+                    <p className="receipt-allocation-note">از مبلغ دریافت، {moneyThousandLabel(selectedReceiptSpill)} بیشتر از مانده فاکتور انتخاب‌شده است و به بدهی‌های قدیمی‌تر همین مشتری تخصیص می‌یابد.</p>
+                  )}
+                  {overpaymentRequiresConfirmation && (
+                    <p className="receipt-credit-warning">این دریافت {moneyThousandLabel(addedReceiptCredit)} بیشتر از کل بدهی است؛ مبلغ مازاد به‌عنوان اعتبار مشتری ثبت می‌شود.</p>
+                  )}
+                  <span className="receipt-live-summary" role="status" aria-atomic="true">بدهی پس از ثبت {moneyThousandLabel(projectedReceiptDebt)}؛ اعتبار پس از ثبت {moneyThousandLabel(projectedReceiptCredit)}</span>
+                </div>
+                {overpaymentRequiresConfirmation && (
+                  <label className="receipt-overpayment-confirm full-field">
+                    <input
+                      type="checkbox"
+                      checked={overpaymentConfirmedForCurrentValues}
+                      onChange={(event) => setForm({
+                        ...form,
+                        overpaymentConfirmationKey: event.target.checked
+                          ? overpaymentConfirmationKey
+                          : "",
+                      })}
+                    />
+                    <span>تأیید می‌کنم مبلغ مازاد به اعتبار مشتری اضافه شود.</span>
+                  </label>
                 )}
                 {sel("method", "روش", ["کارت به کارت", "انتقال بانکی / شبا", "دستگاه کارتخوان", "درگاه پرداخت", "نقدی", "سایر"])}
                 <label>
@@ -2230,32 +2580,52 @@ export default function CoffeeApp() {
                       : <><option value="">انتخاب حساب واریز</option>{bankDestinations.map((destination: R) => <option key={destination.id} value={destination.id}>{destination.label}</option>)}</>}
                   </select>
                 </label>
-                {inp("trackingRef", "کد پیگیری / مرجع (اختیاری)")}
+                <label>
+                  کد پیگیری / مرجع (اختیاری)
+                  <input
+                    value={form.trackingRef || ""}
+                    onChange={(event) => setForm({ ...form, trackingRef: event.target.value })}
+                  />
+                </label>
                 <label className="full-field">توضیحات دریافت<textarea value={form.note || ""} onChange={(event) => setForm({ ...form, note: event.target.value })} placeholder="مثلاً واریز بابت تسویه بخشی از سفارش یا نام واریزکننده" /></label>
               </>
             }
             save={() => {
-              const customer = form.customer || data.customers[0]?.name,
+              const customer = receiptCustomer,
                 paymentAccountId = isCashPaymentMethod(receiptMethod)
                   ? CASH_DESTINATION_ID
                   : selectedPaymentAccountId;
-              if (!isIsoDate(form.date) || !(+form.amount > 0) || !customer)
+              if (!isIsoDate(form.date) || !receiptAmountIsValid || !customer || !receiptCustomerRow)
                 return setMsg("تاریخ معتبر، مبلغ مثبت و انتخاب مشتری الزامی است");
+              if (futureReceiptDate)
+                return setMsg("تاریخ دریافت نمی‌تواند آینده باشد");
               if (!isCashPaymentMethod(receiptMethod) && !bankDestinations.some((destination: R) => String(destination.id) === String(paymentAccountId)))
                 return setMsg("برای دریافت بانکی، حساب مقصد را مشخص کنید");
               if (form.saleId && !receiptInvoices.some((sale: R) => String(sale.id) === String(form.saleId)))
                 return setMsg("فاکتور انتخاب‌شده متعلق به این مشتری نیست");
-              add("receipts", {
-                date: form.date,
-                customer,
-                customerId: data.customers.find((row: R) => row.name === customer)?.id ?? null,
-                saleId: form.saleId || null,
-                amount: +form.amount,
-                method: receiptMethod,
-                paymentAccountId,
-                trackingRef: String(form.trackingRef || "").trim(),
-                note: String(form.note || "").trim(),
-              });
+              if (overpaymentRequiresConfirmation && !overpaymentConfirmedForCurrentValues)
+                return setMsg("برای ثبت مبلغ مازاد، افزودن آن به اعتبار مشتری را تأیید کنید");
+              if (duplicateReceipt)
+                return setMsg("یک دریافت کاملاً مشابه قبلاً ثبت شده است؛ همان رکورد را ویرایش کنید یا کد پیگیری متفاوت وارد کنید");
+              if (receiptSubmitLockRef.current)
+                return setMsg("ثبت دریافت در حال انجام است؛ یک لحظه صبر کنید");
+              receiptSubmitLockRef.current = true;
+              try {
+                add("receipts", {
+                  date: form.date,
+                  customer,
+                  customerId: receiptCustomerRow.id,
+                  saleId: form.saleId || null,
+                  amount: receiptAmount,
+                  amountToman: Math.round(receiptAmount * 1_000_000),
+                  method: receiptMethod,
+                  paymentAccountId,
+                  trackingRef: receiptTrackingRef,
+                  note: String(form.note || "").trim(),
+                });
+              } finally {
+                window.setTimeout(() => { receiptSubmitLockRef.current = false; }, 800);
+              }
             }}
             heads={["تاریخ", "مشتری", "فاکتور", "حساب مقصد", "روش", "کد پیگیری", "مبلغ", "توضیحات", "عملیات"]}
             rows={data.receipts.map((x: R) => [
@@ -2267,7 +2637,7 @@ export default function CoffeeApp() {
                 : destinationById.get(String(x.paymentAccountId))?.label || "تعیین‌نشده",
               x.method,
               x.trackingRef || "—",
-              moneyThousandLabel(x.amount),
+              moneyThousandLabel(rowAmountMillion(x)),
               x.note || "—",
               rowActions("receipts", x),
             ])}
@@ -2323,10 +2693,39 @@ export default function CoffeeApp() {
       const paymentDestinations = getPaymentDestinations(data.settings),
         bankDestinations = paymentDestinations.filter((destination: R) => destination.type === "bank"),
         checkStatus = form.status || "نزد ما",
-        checkCustomer = form.customer || data.customers[0]?.name || "",
+        requestedCheckCustomerId = String(form.customerId || "").trim(),
+        namedCheckCustomers = form.customer
+          ? data.customers.filter(
+              (row: R) => normalizeCustomerName(row.name) === normalizeCustomerName(form.customer),
+            )
+          : [],
+        checkCustomerRow =
+          data.customers.find((row: R) => String(row.id) === requestedCheckCustomerId) ||
+          (namedCheckCustomers.length === 1 ? namedCheckCustomers[0] : null) ||
+          (!form.customer && !requestedCheckCustomerId ? data.customers[0] : null),
+        checkCustomerId = checkCustomerRow?.id != null ? String(checkCustomerRow.id) : "",
+        checkCustomer = checkCustomerRow?.name || form.customer || "",
+        checkLedgerCustomer = customerLedger.customers.find((row: R) =>
+          checkCustomerId
+            ? String(row.customerId) === checkCustomerId
+            : normalizeCustomerName(row.customer) === normalizeCustomerName(checkCustomer),
+        ),
+        checkInvoiceIds = new Set(
+          (checkLedgerCustomer?.invoices || []).map((invoice: R) => String(invoice.saleId)),
+        ),
         checkInvoices = data.sales
-          .filter((sale: R) => sale.customer === checkCustomer)
+          .filter((sale: R) =>
+            checkInvoiceIds.has(String(sale.id)) ||
+            (sale.customerId != null && String(sale.customerId) === checkCustomerId) ||
+            (sale.customerId == null && namedCheckCustomers.length === 1 &&
+              normalizeCustomerName(sale.customer) === normalizeCustomerName(checkCustomer)),
+          )
           .sort((a: R, b: R) => String(b.date || "").localeCompare(String(a.date || ""))),
+        checkFormAmount = form.amountToman != null
+          ? Number(form.amountToman || 0) / 1_000_000
+          : Number(form.amount || 0),
+        checkAmountIsValid = Number.isFinite(checkFormAmount) && checkFormAmount > 0,
+        checkAmount = checkAmountIsValid ? checkFormAmount : 0,
         selectedCheckAccountId = String(form.paymentAccountId || ""),
         destinationById = new Map(paymentDestinations.map((destination: R) => [String(destination.id), destination]));
       return (
@@ -2338,24 +2737,52 @@ export default function CoffeeApp() {
             <>
               {inp("receivedDate", "تاریخ دریافت", "date")}
               {inp("due", "سررسید", "date")}
-              {sel(
-                "customer",
-                "مشتری",
-                data.customers.map((x: R) => x.name),
-              )}
+              <label>
+                مشتری
+                <select
+                  value={checkCustomerId}
+                  onChange={(event) => {
+                    const selectedCustomer = data.customers.find(
+                      (row: R) => String(row.id) === event.target.value,
+                    );
+                    setForm({
+                      ...form,
+                      customerId: selectedCustomer?.id ?? null,
+                      customer: selectedCustomer?.name || "",
+                      saleId: "",
+                    });
+                  }}
+                >
+                  {!checkCustomerId && <option value="">مشتری معتبر را انتخاب کنید</option>}
+                  {data.customers.map((row: R) => <option key={row.id} value={String(row.id)}>{row.name}</option>)}
+                </select>
+              </label>
               <label>
                 فاکتور مرتبط
                 <select value={form.saleId || ""} onChange={(event) => setForm({ ...form, saleId: event.target.value })}>
                   <option value="">تخصیص خودکار به قدیمی‌ترین بدهی</option>
                   {checkInvoices.map((sale: R) => {
                     const ledgerInvoice = customerLedger.invoices.find((invoice: R) => String(invoice.saleId) === String(sale.id));
-                    return <option key={sale.id} value={String(sale.id)}>{getInvoiceNumber(sale)} · {toFaDate(sale.date)} · مانده {moneyThousandLabel(ledgerInvoice?.open ?? sale.total)}</option>;
+                    return <option key={sale.id} value={String(sale.id)}>{getInvoiceNumber(sale)} · {toFaDate(sale.date)} · مانده {moneyThousandLabel(ledgerInvoice?.open ?? rowTotalMillion(sale))}</option>;
                   })}
                 </select>
               </label>
-              {inp("amount", "مبلغ", "money-million")}
+              <MoneyInput
+                label="مبلغ چک"
+                value={form.amount == null && form.amountToman == null ? null : checkFormAmount * 1_000_000}
+                onValueChange={(value) => setForm({
+                  ...form,
+                  amount: value == null ? null : value / 1_000_000,
+                  amountToman: value,
+                })}
+                unit="تومان"
+                example="50.000.000"
+              />
               {inp("checkNumber", "شماره چک / صیاد")}
-              {inp("issuerBank", "بانک صادرکننده (اختیاری)")}
+              <label>
+                بانک صادرکننده (اختیاری)
+                <input value={form.issuerBank || ""} onChange={(event) => setForm({ ...form, issuerBank: event.target.value })} />
+              </label>
               {sel("status", "وضعیت", ["نزد ما", "وصول‌شده", "برگشتی"])}
               {checkStatus === "وصول‌شده" && (
                 <>
@@ -2373,29 +2800,34 @@ export default function CoffeeApp() {
             </>
           }
           save={() => {
-            const customer = form.customer || data.customers[0]?.name,
-              status = form.status || "نزد ما",
-              customerRow = data.customers.find((row: R) => row.name === customer);
+            const customer = checkCustomer,
+              status = form.status || "نزد ما";
             if (
               !isIsoDate(form.receivedDate) ||
               !isIsoDate(form.due) ||
-              !(+form.amount > 0) ||
-              !customer
+              !checkAmountIsValid ||
+              !customer ||
+              !checkCustomerRow
             )
               return setMsg(
                 "تاریخ معتبر دریافت و سررسید، مبلغ مثبت و انتخاب مشتری الزامی است",
               );
+            if (form.receivedDate > currentAccountingDate)
+              return setMsg("تاریخ دریافت چک نمی‌تواند آینده باشد");
             if (form.saleId && !checkInvoices.some((sale: R) => String(sale.id) === String(form.saleId)))
               return setMsg("فاکتور انتخاب‌شده متعلق به این مشتری نیست");
             if (status === "وصول‌شده" && (!isIsoDate(form.clearedDate) || !bankDestinations.some((destination: R) => String(destination.id) === selectedCheckAccountId)))
               return setMsg("برای چک وصول‌شده، تاریخ وصول و حساب مقصد را مشخص کنید");
+            if (status === "وصول‌شده" && form.clearedDate > currentAccountingDate)
+              return setMsg("تاریخ وصول چک نمی‌تواند آینده باشد");
             add("checks", {
               receivedDate: form.receivedDate,
               due: form.due,
               customer,
-              customerId: customerRow?.id ?? null,
+              customerId: checkCustomerRow.id,
               saleId: form.saleId || null,
-              amount: +form.amount,
+              amount: checkAmount,
+              amountToman: Math.round(checkAmount * 1_000_000),
               checkNumber: String(form.checkNumber || "").trim(),
               trackingRef: String(form.checkNumber || "").trim(),
               issuerBank: String(form.issuerBank || "").trim(),
@@ -2411,7 +2843,7 @@ export default function CoffeeApp() {
             x.customer,
             x.saleId ? getInvoiceNumber(data.sales.find((sale: R) => String(sale.id) === String(x.saleId)) || { id: x.saleId, date: x.receivedDate }) : "خودکار / علی‌الحساب",
             x.checkNumber || x.trackingRef || "—",
-            moneyThousandLabel(x.amount),
+            moneyThousandLabel(rowAmountMillion(x)),
             toFaDate(x.due),
             <select
               key={`${x.id}-status`}
@@ -3669,11 +4101,16 @@ export default function CoffeeApp() {
     );
   }
   function PaymentAccountsLedger() {
-    const allLedger = buildPaymentLedger(data),
-      monthLedger = buildPaymentLedger(data, expenseSummary.bounds.month),
+    const allLedger = buildPaymentLedger(data, { to: currentAccountingDate }),
+      monthLedger = buildPaymentLedger(data, {
+        from: expenseSummary.bounds.month.from,
+        to: currentAccountingDate,
+      }),
       rangedLedger = buildPaymentLedger(data, {
         from: paymentLedgerFilter.from || undefined,
-        to: paymentLedgerFilter.to || undefined,
+        to: paymentLedgerFilter.to && paymentLedgerFilter.to < currentAccountingDate
+          ? paymentLedgerFilter.to
+          : currentAccountingDate,
       }),
       visibleRows = rangedLedger.rows.filter((row: R) =>
         (paymentLedgerFilter.destination === "all" || row.paymentAccountId === paymentLedgerFilter.destination) &&
@@ -3706,6 +4143,14 @@ export default function CoffeeApp() {
           <div className="debt-reminder" role="status">
             <b>نیاز به تکمیل</b>
             <span>بعضی دریافت‌های قدیمی یا چک‌های وصول‌شده حساب مقصد ندارند. از جدول پایین روی «تکمیل» بزنید.</span>
+          </div>
+        )}
+
+        {allLedger.anomalies.length > 0 && (
+          <div className="debt-reminder" role="alert">
+            <b>دریافت نیازمند اصلاح</b>
+            <span>{f(allLedger.anomalies.length)} رکورد تاریخ معتبر یا شناسه یکتا ندارد و در جمع حساب‌ها منظور نشده است.</span>
+            <button type="button" onClick={() => setPage(allLedger.anomalies[0]?.source === "check" ? "چک‌ها" : "دریافت‌ها")}>بررسی رکوردها</button>
           </div>
         )}
 
@@ -3752,8 +4197,16 @@ export default function CoffeeApp() {
         editing?.collection === "sales"
           ? data.sales.find((sale: R) => String(sale.id) === editing.id)
           : null,
-      customerName = form.customer || data.customers[0]?.name,
-      customer = data.customers.find((x: R) => x.name === customerName),
+      requestedCustomerId = String(form.customerId || "").trim(),
+      namedCustomers = form.customer
+        ? data.customers.filter((row: R) => row.name === form.customer)
+        : [],
+      customer =
+        data.customers.find((row: R) => String(row.id) === requestedCustomerId) ||
+        (namedCustomers.length === 1 ? namedCustomers[0] : null) ||
+        (!form.customer && !requestedCustomerId ? data.customers[0] : null),
+      customerId = customer?.id != null ? String(customer.id) : "",
+      customerName = customer?.name || form.customer || "",
       address = form.address || customer?.addresses?.[0] || "",
       shippingPayer = form.shippingPayer || "با قهوه بحار",
       shippingCost = Math.max(+form.shippingCost || 0, 0),
@@ -3819,7 +4272,7 @@ export default function CoffeeApp() {
         Number.isFinite(total) &&
         total >= 0 &&
         total <= listTotal + 1e-9 &&
-        Boolean(customerName) &&
+        Boolean(customerId && customerName) &&
         inventoryOk;
     return (
       <Crud
@@ -3841,11 +4294,26 @@ export default function CoffeeApp() {
               value={dueDate}
               onChange={(value) => setForm({ ...form, dueDate: value })}
             />
-            {sel(
-              "customer",
-              "مشتری",
-              data.customers.map((x: R) => x.name),
-            )}
+            <label>
+              مشتری
+              <select
+                value={customerId}
+                onChange={(event) => {
+                  const selectedCustomer = data.customers.find(
+                    (row: R) => String(row.id) === event.target.value,
+                  );
+                  setForm({
+                    ...form,
+                    customerId: selectedCustomer?.id ?? null,
+                    customer: selectedCustomer?.name || "",
+                    address: selectedCustomer?.addresses?.[0] || "",
+                  });
+                }}
+              >
+                {!customerId && <option value="">مشتری معتبر را انتخاب کنید</option>}
+                {data.customers.map((row: R) => <option key={row.id} value={String(row.id)}>{row.name}</option>)}
+              </select>
+            </label>
             {customer?.addresses?.length > 0 &&
               sel("address", "نشانی تحویل", customer.addresses)}
             {sel("shippingPayer", "هزینه ارسال", [
@@ -3958,6 +4426,7 @@ export default function CoffeeApp() {
               items: pricedItems,
               product: normalizedItems.length === 1 ? normalizedItems[0].product : `${normalizedItems.length} قلم محصول`,
               customer: customerName,
+              customerId: customer?.id ?? null,
               address,
               roastLevel: normalizedItems.length === 1 ? normalizedItems[0].roastLevel : "ترکیبی",
               shippingPayer,
@@ -4010,7 +4479,7 @@ export default function CoffeeApp() {
           x.customer,
           getSaleItems(x).map((item: R) => `${item.product} (${f(item.kg)}kg)`).join(" + "),
           f(getSaleItems(x).reduce((sum: number, item: R) => sum + item.kg, 0)),
-          fMoneyThousand(x.total),
+          fMoneyThousand(rowTotalMillion(x)),
           <button className="link" key={x.id} onClick={() => invoice(x)}>
             مشاهده / اشتراک
           </button>,

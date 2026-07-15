@@ -74,6 +74,25 @@ test("requires every working-capital component to be explicitly recorded, includ
   assert.ok(result.blockers.some((row) => row.code === "working_capital_missing"));
 });
 
+test("blocks closing a month while a receipt needs date or id repair", () => {
+  const result = preparePeriodClose({
+    sales: [], purchases: [], checks: [], expenses: [], investors: [],
+    receipts: [{ id: "broken", date: "", customer: "A", amount: 10, method: "نقدی" }],
+    settings: {
+      paymentAccounts: [{
+        id: "bank", bank: "ملی", openingDate: "2026-06-22", openingBalanceToman: 0,
+      }],
+      workingCapitalReserve: {
+        fixedAmountToman: 0, greenBeanBudgetToman: 0,
+        workshopBudgetToman: 0, safetyBufferToman: 0,
+      },
+    },
+  }, { periodKey: "1405-04" });
+
+  assert.equal(result.ready, false);
+  assert.ok(result.blockers.some((row) => row.code === "receipts_need_repair"));
+});
+
 test("does not close a received investor case without actual dated funding", () => {
   const result = preparePeriodClose({
     sales: [], purchases: [], receipts: [], checks: [], expenses: [],

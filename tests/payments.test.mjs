@@ -5,6 +5,8 @@ import {
   CASH_DESTINATION_ID,
   UNASSIGNED_DESTINATION_ID,
 } from "../app/lib/payments.mjs";
+import { buildCustomerLedger } from "../app/lib/accounting.mjs";
+import { calculateFinancials } from "../app/lib/finance.mjs";
 
 const close = (actual, expected) =>
   assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
@@ -55,4 +57,70 @@ test("filters ledger totals by inclusive date range", () => {
 
   assert.deepEqual(ledger.rows.map((row) => row.id), ["inside"]);
   close(ledger.total, 2);
+});
+
+test("excludes invalid-date payments consistently from cash and customer debt", () => {
+  const data = {
+    settings,
+    customers: [{ id: "c1", name: "A" }],
+    sales: [{ id: "s1", date: "2026-07-01", customer: "A", total: 100 }],
+    receipts: [
+      { id: "valid", date: "2026-07-02", customerId: "c1", customer: "A", amount: 50, method: "نقدی" },
+      { id: "missing", date: "", customerId: "c1", customer: "A", amount: 100, method: "نقدی" },
+      { id: "impossible", date: "2026-02-31", customerId: "c1", customer: "A", amount: 100, method: "نقدی" },
+    ],
+    checks: [],
+  };
+  const payments = buildPaymentLedger(data, { from: "2026-07-01", to: "2026-07-31" }),
+    customers = buildCustomerLedger(data, { asOf: "2026-07-31" });
+
+  close(payments.total, 50);
+  close(customers.totals.receivables, 50);
+  assert.equal(payments.anomalies.length, 2);
+  assert.deepEqual(payments.anomalies.map((row) => row.id), ["missing", "impossible"]);
+});
+
+test("deduplicates payment ids consistently across cash and customer ledgers", () => {
+  const data = {
+    settings,
+    customers: [{ id: "c1", name: "A" }],
+    sales: [{ id: "s1", date: "2026-07-01", customerId: "c1", customer: "A", total: 100 }],
+    receipts: [
+      { id: "same", date: "2026-07-02", customerId: "c1", customer: "A", amount: 30, method: "نقدی" },
+      { id: "same", date: "2026-07-03", customerId: "c1", customer: "A", amount: 30, method: "نقدی" },
+    ],
+    checks: [],
+  };
+  const payments = buildPaymentLedger(data, { to: "2026-07-31" }),
+    customers = buildCustomerLedger(data, { asOf: "2026-07-31" });
+
+  close(payments.total, 30);
+  close(customers.clearedEvents.reduce((sum, row) => sum + row.amount, 0), 30);
+  close(customers.totals.receivables, 70);
+  assert.equal(payments.rows.length, 1);
+  assert.ok(payments.anomalies.some((row) => row.reason === "duplicate-id"));
+});
+
+test("does not treat a future cleared check as current cash or settled debt", () => {
+  const data = {
+    settings: { ...settings, split: 50 },
+    customers: [{ id: "c1", name: "A" }],
+    sales: [{
+      id: "s1", date: "2026-07-01", customerId: "c1", customer: "A",
+      total: 100, cogsTotal: 40, cogsComplete: true,
+    }],
+    receipts: [], expenses: [], purchases: [],
+    checks: [{
+      id: "future-check", receivedDate: "2026-07-10", clearedDate: "2026-07-20",
+      customerId: "c1", customer: "A", amount: 100, status: "وصول‌شده",
+      paymentAccountId: "bank-a",
+    }],
+  };
+  const payments = buildPaymentLedger(data, { to: "2026-07-15" }),
+    financials = calculateFinancials(data, { to: "2026-07-15" });
+
+  close(payments.total, 0);
+  close(financials.clearedCash, 0);
+  close(financials.receivables, 100);
+  close(financials.distributable, 0);
 });

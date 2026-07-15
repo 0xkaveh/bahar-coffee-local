@@ -7,12 +7,20 @@ import {
   calculatePartnerBalances,
   EXPENSE_CATEGORIES,
   getExpenseEffect,
+  normalizeCustomerName,
   summarizeExpenses,
   previousJalaaliMonthBounds,
 } from "../app/lib/accounting.mjs";
 
 const close = (actual, expected) =>
   assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
+
+test("normalizes Persian and Arabic customer-name variants consistently", () => {
+  assert.equal(
+    normalizeCustomerName("  علی‌ کاظمی  "),
+    normalizeCustomerName("علي كاظمي"),
+  );
+});
 
 test("keeps one customer's credit separate from another customer's debt", () => {
   const ledger = buildCustomerLedger({
@@ -55,6 +63,170 @@ test("allocates partial receipts FIFO across only the same customer's invoices",
   assert.equal(a.invoices[1].status, "partial");
   close(a.debt, 30);
   close(ledger.byCustomer["id:b"].debt, 70);
+});
+
+test("applies a partial receipt to a legacy invoice missing customerId", () => {
+  const ledger = buildCustomerLedger({
+    customers: [{ id: "c1", name: "A" }],
+    sales: [
+      { id: "s1", date: "2026-07-01", customer: "A", total: 100 },
+    ],
+    receipts: [
+      {
+        id: "r1",
+        date: "2026-07-02",
+        customerId: "c1",
+        customer: "A",
+        amount: 50,
+        method: "بانک",
+      },
+    ],
+    checks: [],
+  });
+  const invoice = ledger.invoices.find((row) => row.saleId === "s1");
+
+  close(invoice.paid, 50);
+  close(invoice.open, 50);
+  close(ledger.totals.receivables, 50);
+  close(ledger.totals.credit, 0);
+  assert.equal(ledger.customers.length, 1);
+  assert.equal(ledger.customers[0].customerId, "c1");
+});
+
+test("reconciles a legacy invoice when Persian and Arabic name letters differ", () => {
+  const ledger = buildCustomerLedger({
+    customers: [{ id: "c1", name: "علی کاظمی" }],
+    sales: [{ id: "s1", date: "2026-07-01", customer: "علي كاظمي", total: 100 }],
+    receipts: [{
+      id: "r1",
+      date: "2026-07-02",
+      customerId: "c1",
+      customer: "علی کاظمی",
+      amount: 50,
+      method: "بانک",
+    }],
+    checks: [],
+  });
+
+  close(ledger.totals.receivables, 50);
+  close(ledger.totals.credit, 0);
+  assert.equal(ledger.customers.length, 1);
+});
+
+test("ignores invalid and future rows when learning customer aliases", () => {
+  const ledger = buildCustomerLedger({
+    customers: [{ id: "c1", name: "A" }],
+    sales: [{ id: "s1", date: "2026-07-01", customer: "A", total: 100 }],
+    receipts: [
+      { id: "valid", date: "2026-07-02", customerId: "c1", customer: "A", amount: 100 },
+      { id: "invalid", date: "", customerId: "c2", customer: "A", amount: 100 },
+      { id: "future", date: "2026-08-01", customerId: "c3", customer: "A", amount: 100 },
+    ],
+    checks: [],
+  }, { asOf: "2026-07-15" });
+
+  close(ledger.totals.receivables, 0);
+  close(ledger.totals.credit, 0);
+  assert.equal(ledger.customers.length, 1);
+  assert.equal(ledger.customers[0].customerId, "c1");
+});
+
+test("uses a unique historical name alias to reconcile an id-backed customer", () => {
+  const ledger = buildCustomerLedger({
+    customers: [{ id: "c1", name: "نام جدید" }],
+    sales: [
+      { id: "s1", date: "2026-07-01", customer: "نام قدیم", total: 100 },
+    ],
+    receipts: [
+      {
+        id: "r1",
+        date: "2026-07-02",
+        customerId: "c1",
+        customer: "نام قدیم",
+        amount: 50,
+        method: "بانک",
+      },
+    ],
+    checks: [],
+  });
+
+  close(ledger.invoices[0].open, 50);
+  close(ledger.totals.credit, 0);
+  assert.equal(ledger.customers.length, 1);
+  assert.equal(ledger.customers[0].customer, "نام جدید");
+});
+
+test("honors a linked invoice across legacy name and customerId records", () => {
+  const ledger = buildCustomerLedger({
+    customers: [{ id: "c1", name: "A" }],
+    sales: [
+      { id: "old", date: "2026-07-01", customer: "A", total: 100 },
+      { id: "target", date: "2026-07-02", customer: "A", total: 100 },
+    ],
+    receipts: [
+      {
+        id: "r1",
+        date: "2026-07-03",
+        customerId: "c1",
+        customer: "A",
+        saleId: "target",
+        amount: 100,
+        method: "بانک",
+      },
+    ],
+    checks: [],
+  });
+
+  close(ledger.invoices.find((row) => row.saleId === "old").open, 100);
+  close(ledger.invoices.find((row) => row.saleId === "target").open, 0);
+  close(ledger.totals.receivables, 100);
+  close(ledger.totals.credit, 0);
+});
+
+test("keeps only true surplus as customer credit after overpayment", () => {
+  const ledger = buildCustomerLedger({
+    customers: [{ id: "c1", name: "A" }],
+    sales: [
+      { id: "s1", date: "2026-07-01", customer: "A", total: 100 },
+    ],
+    receipts: [
+      {
+        id: "r1",
+        date: "2026-07-02",
+        customerId: "c1",
+        customer: "A",
+        amount: 150,
+        method: "بانک",
+      },
+    ],
+    checks: [],
+  });
+
+  close(ledger.invoices[0].paid, 100);
+  close(ledger.invoices[0].open, 0);
+  close(ledger.totals.receivables, 0);
+  close(ledger.totals.credit, 50);
+  assert.equal(ledger.customers.length, 1);
+});
+
+test("does not merge an ambiguous duplicate customer name", () => {
+  const ledger = buildCustomerLedger({
+    customers: [
+      { id: "c1", name: "A" },
+      { id: "c2", name: "A" },
+    ],
+    sales: [
+      { id: "s1", date: "2026-07-01", customer: "A", total: 100 },
+    ],
+    receipts: [
+      { id: "r1", date: "2026-07-02", customerId: "c1", customer: "A", amount: 50, method: "بانک" },
+    ],
+    checks: [],
+  });
+
+  close(ledger.totals.receivables, 100);
+  close(ledger.totals.credit, 50);
+  assert.equal(ledger.customers.length, 2);
 });
 
 test("allocates a linked receipt to its invoice first and carries only surplus to older debt", () => {
@@ -108,6 +280,21 @@ test("pending checks cover debt without paying it and cleared checks pay exactly
   close(cleared.totals.receivables, 40);
   close(cleared.totals.pendingChecks, 0);
   assert.equal(cleared.clearedEvents.length, 1);
+});
+
+test("never applies an undated receipt or cleared check to customer debt", () => {
+  const ledger = buildCustomerLedger({
+    sales: [{ id: "s1", date: "2026-07-01", customer: "A", total: 100 }],
+    receipts: [
+      { id: "r1", date: "", customer: "A", amount: 60, method: "بانک" },
+      { id: "r2", date: "2026-02-31", customer: "A", amount: 100, method: "بانک" },
+    ],
+    checks: [{ id: "c1", customer: "A", amount: 40, status: "وصول‌شده" }],
+  });
+
+  close(ledger.totals.receivables, 100);
+  close(ledger.totals.credit, 0);
+  assert.equal(ledger.clearedEvents.length, 0);
 });
 
 test("reports invoice aging from dueDate and leaves legacy invoices in no-due-date", () => {

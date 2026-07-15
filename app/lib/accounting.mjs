@@ -20,21 +20,71 @@ const purchaseTotalMillion = (purchase) =>
     ? n(purchase.totalToman) / 1e6
     : n(purchase?.total);
 
-const normalizeText = (value) =>
+export const normalizeCustomerName = (value) =>
   String(value || "")
+    .normalize("NFKC")
+    .replace(/ي/g, "ی")
+    .replace(/ك/g, "ک")
     .replace(/\u200c/g, " ")
     .replace(/\s+/g, " ")
     .trim()
     .toLowerCase();
 
-const validDate = (value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value || ""));
+const normalizeText = normalizeCustomerName;
+
+const validDate = (value) => {
+  const text = String(value || "");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return false;
+  const parsed = new Date(`${text}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === text;
+};
 const inRange = (date, from, to) =>
   (!from || String(date || "") >= from) && (!to || String(date || "") <= to);
 
-const customerKey = (row) =>
-  row?.customerId != null && String(row.customerId).trim()
-    ? `id:${String(row.customerId)}`
-    : `name:${normalizeText(row?.customer) || "بدون مشتری"}`;
+/**
+ * Resolves legacy name-only rows and newer id-backed rows to one customer.
+ * A name is promoted to an id only when every known occurrence of that name
+ * points to the same id, so duplicate/ambiguous names never merge accounts.
+ */
+export function createCustomerIdentityResolver(data = {}) {
+  const idsByName = new Map(),
+    namesById = new Map();
+  const remember = (idValue, nameValue, authoritativeName = false) => {
+    const id = String(idValue ?? "").trim(),
+      normalizedName = normalizeText(nameValue);
+    if (!id || !normalizedName) return;
+    if (!idsByName.has(normalizedName)) idsByName.set(normalizedName, new Set());
+    idsByName.get(normalizedName).add(id);
+    if (authoritativeName || !namesById.has(id))
+      namesById.set(id, String(nameValue || "").trim());
+  };
+
+  for (const customer of data?.customers || [])
+    remember(customer?.id, customer?.name, true);
+  for (const collection of ["sales", "receipts", "checks"])
+    for (const row of data?.[collection] || [])
+      remember(row?.customerId, row?.customer);
+
+  const resolve = (row) => {
+    const explicitId = String(row?.customerId ?? "").trim(),
+      normalizedName = normalizeText(row?.customer),
+      candidateIds = idsByName.get(normalizedName),
+      inferredId = candidateIds?.size === 1 ? [...candidateIds][0] : "",
+      id = explicitId || inferredId || null,
+      fallbackName = String(row?.customer || "").trim() || "بدون مشتری",
+      name = id && namesById.has(id) ? namesById.get(id) : fallbackName;
+    return {
+      id,
+      name,
+      key: id ? `id:${id}` : `name:${normalizedName || "بدون مشتری"}`,
+    };
+  };
+
+  return {
+    resolve,
+    keyFor: (row) => resolve(row).key,
+  };
+}
 
 const compareEvents = (a, b) =>
   String(a.date || "").localeCompare(String(b.date || "")) ||
@@ -85,24 +135,60 @@ const agingBucket = (invoice, asOf) => {
  * All returned monetary values retain the legacy app unit: million tomans.
  */
 export function buildCustomerLedger(data, { asOf } = {}) {
-  const cutoff = validDate(asOf) ? asOf : null;
-  const invoices = (data?.sales || [])
-    .filter((sale) => !cutoff || !validDate(sale.date) || sale.date <= cutoff)
-    .map((sale, index) => ({
-      id: sale.id ?? `legacy-sale-${index}`,
-      saleId: sale.id ?? `legacy-sale-${index}`,
-      customerKey: customerKey(sale),
-      customerId: sale.customerId ?? null,
-      customer: sale.customer || "بدون مشتری",
-      date: sale.date || "",
-      dueDate: sale.dueDate || sale.paymentDueDate || "",
-      total: Math.max(saleTotalMillion(sale), 0),
-      paid: 0,
-      allocations: [],
-      paidAt: null,
-      pendingCoverage: 0,
-      index,
-    }))
+  const cutoff = validDate(asOf) ? asOf : null,
+    eligibleSaleEntries = (data?.sales || [])
+      .map((sale, sourceIndex) => ({ sale, sourceIndex }))
+      .filter(({ sale }) => !cutoff || !validDate(sale.date) || sale.date <= cutoff),
+    eligibleSales = eligibleSaleEntries.map(({ sale }) => sale),
+    eligibleReceipts = (data?.receipts || []).filter((receipt) => {
+      const date = receipt.date || "";
+      return !isCheckMethod(receipt.method) && validDate(date) && (!cutoff || date <= cutoff);
+    }),
+    eligibleChecks = (data?.checks || []).filter((check) => {
+      const clearedDate = check.clearedDate || check.date || check.receivedDate || check.due || "",
+        receivedDate = check.receivedDate || check.date || check.due || "",
+        eventDate = isClearedCheck(check.status)
+          ? clearedDate
+          : isPendingCheck(check.status)
+            ? receivedDate
+            : "";
+      return validDate(eventDate) && (!cutoff || eventDate <= cutoff);
+    }),
+    customerIdentity = createCustomerIdentityResolver({
+      ...data,
+      sales: eligibleSales,
+      receipts: eligibleReceipts,
+      checks: eligibleChecks,
+    });
+  const anomalies = [],
+    saleIds = new Set();
+  for (const { sale } of eligibleSaleEntries) {
+    if (sale?.id == null) continue;
+    const id = String(sale.id),
+      key = `sale:${id}`;
+    if (saleIds.has(key)) anomalies.push({ id, source: "sale", reason: "duplicate-id", date: sale.date || "" });
+    else saleIds.add(key);
+  }
+  const invoices = eligibleSaleEntries
+    .map(({ sale, sourceIndex }, index) => {
+      const identity = customerIdentity.resolve(sale);
+      return {
+        id: sale.id ?? `legacy-sale-${index}`,
+        saleId: sale.id ?? `legacy-sale-${index}`,
+        customerKey: identity.key,
+        customerId: identity.id,
+        customer: identity.name,
+        date: sale.date || "",
+        dueDate: sale.dueDate || sale.paymentDueDate || "",
+        total: Math.max(saleTotalMillion(sale), 0),
+        paid: 0,
+        allocations: [],
+        paidAt: null,
+        pendingCoverage: 0,
+        sourceIndex,
+        index,
+      };
+    })
     .sort(compareEvents);
 
   const clearedEvents = [];
@@ -110,22 +196,29 @@ export function buildCustomerLedger(data, { asOf } = {}) {
   const seen = new Set();
   const addEvent = (target, event, kind) => {
     const key = `${kind}:${String(event.id)}`;
-    if (seen.has(key)) return;
+    if (seen.has(key)) {
+      anomalies.push({
+        id: String(event.id),
+        source: event.source || kind,
+        reason: "duplicate-id",
+        date: event.date || "",
+      });
+      return;
+    }
     seen.add(key);
     target.push(event);
   };
 
-  for (const [index, receipt] of (data?.receipts || []).entries()) {
-    if (isCheckMethod(receipt.method)) continue;
+  for (const [index, receipt] of eligibleReceipts.entries()) {
     const date = receipt.date || "";
-    if (cutoff && validDate(date) && date > cutoff) continue;
+    const identity = customerIdentity.resolve(receipt);
     addEvent(
       clearedEvents,
       {
         id: receipt.id ?? `legacy-receipt-${index}`,
-        customerKey: customerKey(receipt),
-        customerId: receipt.customerId ?? null,
-        customer: receipt.customer || "بدون مشتری",
+        customerKey: identity.key,
+        customerId: identity.id,
+        customer: identity.name,
         amount: Math.max(amountMillion(receipt), 0),
         date,
         index,
@@ -140,19 +233,19 @@ export function buildCustomerLedger(data, { asOf } = {}) {
     );
   }
 
-  for (const [index, check] of (data?.checks || []).entries()) {
+  for (const [index, check] of eligibleChecks.entries()) {
     const clearedDate =
       check.clearedDate || check.date || check.receivedDate || check.due || "";
     const receivedDate = check.receivedDate || check.date || check.due || "";
+    const identity = customerIdentity.resolve(check);
     if (isClearedCheck(check.status)) {
-      if (cutoff && validDate(clearedDate) && clearedDate > cutoff) continue;
       addEvent(
         clearedEvents,
         {
           id: check.id ?? `legacy-check-${index}`,
-          customerKey: customerKey(check),
-          customerId: check.customerId ?? null,
-          customer: check.customer || "بدون مشتری",
+          customerKey: identity.key,
+          customerId: identity.id,
+          customer: identity.name,
           amount: Math.max(amountMillion(check), 0),
           date: clearedDate,
           index,
@@ -166,14 +259,13 @@ export function buildCustomerLedger(data, { asOf } = {}) {
         "check",
       );
     } else if (isPendingCheck(check.status)) {
-      if (cutoff && validDate(receivedDate) && receivedDate > cutoff) continue;
       addEvent(
         pendingEvents,
         {
           id: check.id ?? `legacy-check-${index}`,
-          customerKey: customerKey(check),
-          customerId: check.customerId ?? null,
-          customer: check.customer || "بدون مشتری",
+          customerKey: identity.key,
+          customerId: identity.id,
+          customer: identity.name,
           amount: Math.max(amountMillion(check), 0),
           date: receivedDate,
           dueDate: check.due || "",
@@ -358,6 +450,7 @@ export function buildCustomerLedger(data, { asOf } = {}) {
     byCustomer: Object.fromEntries(customers.map((customer) => [customer.key, customer])),
     clearedEvents,
     pendingEvents,
+    anomalies,
     totals,
   };
 }

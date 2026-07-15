@@ -183,6 +183,94 @@ test("does not let one customer's credit hide another customer's receivable", ()
   close(result.customerLedger.byCustomer["name:b"].debt, 100);
 });
 
+test("does not settle two invoices that share a corrupted duplicate sale id", () => {
+  const data = {
+    products: [], purchases: [], expenses: [], checks: [],
+    settings: { split: 50 },
+    sales: [
+      { id: "same", date: "2026-07-01", customer: "A", total: 100, cogsTotal: 40, cogsComplete: true },
+      { id: "same", date: "2026-07-02", customer: "A", total: 100, cogsTotal: 40, cogsComplete: true },
+    ],
+    receipts: [{ id: "r1", date: "2026-07-03", customer: "A", amount: 100, method: "نقدی" }],
+  };
+  const report = calculateFinancials(data, { to: "2026-07-31" });
+
+  close(report.receivables, 100);
+  close(report.settledRevenue, 100);
+  close(report.settledCogs, 40);
+  close(report.distributable, 60);
+  assert.ok(report.customerLedger.anomalies.some(
+    (row) => row.source === "sale" && row.reason === "duplicate-id",
+  ));
+});
+
+test("reports a partial receipt against a legacy name-only invoice consistently", () => {
+  const result = calculateFinancials({
+    products: [], purchases: [], checks: [], expenses: [],
+    customers: [{ id: "c1", name: "A" }],
+    sales: [
+      { id: "s1", date: "2026-07-01", customer: "A", total: 100, cogsTotal: 40 },
+    ],
+    receipts: [
+      { id: "r1", date: "2026-07-02", customerId: "c1", customer: "A", amount: 50, method: "بانک" },
+    ],
+    settings: { partner: 0, split: 50 },
+  });
+
+  close(result.clearedCash, 50);
+  close(result.receivables, 50);
+  close(result.customerCredit, 0);
+  assert.deepEqual(result.settledSaleIds, []);
+});
+
+test("uses amountToman receipts consistently in cash and customer debt", () => {
+  const result = calculateFinancials({
+    products: [], purchases: [], checks: [], expenses: [], customers: [],
+    sales: [
+      { id: "s1", date: "2026-07-01", customer: "A", total: 100, cogsTotal: 40 },
+    ],
+    receipts: [
+      { id: "r1", date: "2026-07-02", customer: "A", amountToman: 50_000_000, method: "بانک" },
+    ],
+    settings: { partner: 0, split: 50 },
+  });
+
+  close(result.clearedCash, 50);
+  close(result.receivables, 50);
+});
+
+test("uses totalToman invoices consistently in revenue and customer debt", () => {
+  const result = calculateFinancials({
+    products: [], purchases: [], receipts: [], checks: [], expenses: [], customers: [],
+    sales: [
+      { id: "s1", date: "2026-07-01", customer: "A", totalToman: 100_000_000, cogsTotal: 40 },
+    ],
+    settings: { partner: 0, split: 50 },
+  });
+
+  close(result.revenue, 100);
+  close(result.receivables, 100);
+  close(result.operatingProfit, 60);
+});
+
+test("an invalid-date receipt cannot settle an invoice or unlock profit", () => {
+  const result = calculateFinancials({
+    products: [], purchases: [], checks: [], expenses: [], customers: [],
+    sales: [
+      { id: "s1", date: "2026-07-01", customer: "A", total: 100, cogsTotal: 40 },
+    ],
+    receipts: [
+      { id: "r1", date: "", customer: "A", amount: 100, method: "بانک" },
+    ],
+    settings: { partner: 0, split: 50 },
+  });
+
+  close(result.clearedCash, 0);
+  close(result.receivables, 100);
+  close(result.distributable, 0);
+  assert.deepEqual(result.settledSaleIds, []);
+});
+
 test("honors a receipt's linked invoice before FIFO allocation", () => {
   const result = calculateFinancials({
     products: [], purchases: [], checks: [], expenses: [],
